@@ -1,0 +1,88 @@
+:root {
+  --tg-bg: #f2f4f8;
+  --tg-card: #ffffff;
+  --tg-secondary: #eef1f6;
+  --tg-text: #111827;
+  --tg-hint: #6b7280;
+  --tg-border: rgba(17, 24, 39, 0.08);
+  --tg-accent: #2563eb;
+  --tg-accent-text: #ffffff;
+}
+
+html.dark {
+  --tg-bg: #0f172a;
+  --tg-card: #1e293b;
+  --tg-secondary: #283548;
+  --tg-text: #f8fafc;
+  --tg-hint: #94a3b8;
+  --tg-border: rgba(248, 250, 252, 0.1);
+  --tg-accent: #3b82f6;
+  --tg-accent-text: #ffffff;
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--tg-bg);
+  color: var(--tg-text);
+  min-height: 100vh;
+}
+
+.app-container {
+  width: 100%;
+  max-width: 480px;
+  min-height: 100vh;
+  margin: 0 auto;
+  background-color: var(--tg-bg);
+  position: relative;
+}
+
+.tg-card {
+  background-color: var(--tg-card) !important;
+  border: 1px solid var(--tg-border);
+}
+
+.tg-secondary {
+  background-color: var(--tg-secondary) !important;
+}
+
+.tg-text {
+  color: var(--tg-text);
+}
+
+.tg-hint {
+  color: var(--tg-hint);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-up {
+  animation: fadeSlideUp 0.18s ease-out;
+}
