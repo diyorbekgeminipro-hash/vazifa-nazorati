@@ -6,6 +6,7 @@ import {
   QUICK_NOTES,
   STATUS_CONFIG,
   buildParentShareText,
+  cloudChangeTeacherPin,
   cloudGetParentPortal,
   cloudTeacherLoad,
   cloudTeacherSync,
@@ -176,11 +177,16 @@ function App() {
   const [isDark, setIsDark] = useState(false);
   const [toast, setToast] = useState("");
 
-  // Modals state for Groups tab
+  // Modals state for Groups tab & PIN change
   const [groupModal, setGroupModal] = useState(null);
   const [groupNameInput, setGroupNameInput] = useState("");
   const [studentModal, setStudentModal] = useState(null);
   const [studentInput, setStudentInput] = useState("");
+  const [pinModalOpen, setPinModalOpen] = useState(false);
+  const [oldPinField, setOldPinField] = useState("");
+  const [newPinField, setNewPinField] = useState("");
+  const [pinModalError, setPinModalError] = useState("");
+  const [pinModalLoading, setPinModalLoading] = useState(false);
 
   const syncTimerRef = useRef(null);
   const skipNextSyncRef = useRef(true);
@@ -304,6 +310,32 @@ function App() {
     setParentCode("");
     setParentData(null);
     setAppMode("welcome");
+  }
+
+  async function handleChangePinSubmit(e) {
+    e.preventDefault();
+    const oldP = (oldPinField || teacherPin).trim();
+    const newP = newPinField.trim();
+    if (newP.length < 4) {
+      setPinModalError("Yangi PIN kamida 4 ta belgidan iborat bo'lsin");
+      return;
+    }
+    triggerHaptic("light");
+    setPinModalLoading(true);
+    setPinModalError("");
+    try {
+      await cloudChangeTeacherPin(oldP, newP);
+      setTeacherPin(newP);
+      saveAuthSession({ mode: "teacher", teacherPin: newP, parentCode: "" });
+      setPinModalOpen(false);
+      setOldPinField("");
+      setNewPinField("");
+      showToast("O'qituvchi PIN kodi yangilandi 🔐");
+    } catch (err) {
+      setPinModalError(err.message || "PIN o'zgartirishda xato");
+    } finally {
+      setPinModalLoading(false);
+    }
   }
 
   async function handleParentLoginSubmit(e) {
@@ -870,7 +902,7 @@ function App() {
                       ${authLoading ? "Kirilmoqda..." : "O'qituvchi sifatida kirish"}
                     </button>
                     <p class="text-[11px] tg-hint text-center m-0">
-                      Boshlang'ich PIN kod: <b>2026</b>
+                      Faqat o'qituvchi uchun maxsus PIN kod
                     </p>
                   </form>
                 `}
@@ -1618,6 +1650,19 @@ function App() {
         <div class="flex items-center gap-1.5">
           <button
             type="button"
+            onClick=${() => {
+              setOldPinField(teacherPin);
+              setNewPinField("");
+              setPinModalError("");
+              setPinModalOpen(true);
+            }}
+            class="w-9 h-9 rounded-xl tg-secondary flex items-center justify-center text-sm active:scale-95 transition-transform"
+            title="PIN kodni o'zgartirish"
+          >
+            🔐
+          </button>
+          <button
+            type="button"
             onClick=${toggleTheme}
             class="w-9 h-9 rounded-xl tg-secondary flex items-center justify-center text-base active:scale-95 transition-transform"
             title="Yorug'/Qorong'u mavzu"
@@ -1747,6 +1792,56 @@ function App() {
               class="w-full py-3 rounded-xl bg-blue-600 text-white font-bold text-sm"
             >
               Saqlash
+            </button>
+          </form>
+        </div>
+      `}
+
+      ${pinModalOpen &&
+      html`
+        <div
+          class="fixed inset-0 z-50 bg-black/50 flex items-end justify-center"
+          onClick=${(e) => e.target === e.currentTarget && setPinModalOpen(false)}
+        >
+          <form
+            onSubmit=${handleChangePinSubmit}
+            class="w-full max-w-[480px] tg-card rounded-t-3xl p-5 space-y-3.5 animate-fade-up"
+          >
+            <div class="flex items-center justify-between">
+              <h3 class="text-base font-extrabold m-0">🔐 O'qituvchi PIN kodini o'zgartirish</h3>
+              <button type="button" onClick=${() => setPinModalOpen(false)} class="tg-hint font-bold">✕</button>
+            </div>
+            <div>
+              <label class="block text-xs font-bold tg-hint mb-1">Hozirgi PIN kod</label>
+              <input
+                type="password"
+                inputMode="numeric"
+                value=${oldPinField}
+                onInput=${(e) => setOldPinField(e.target.value)}
+                placeholder="Hozirgi PIN"
+                class="w-full tg-secondary tg-text px-3.5 py-2.5 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+            </div>
+            <div>
+              <label class="block text-xs font-bold tg-hint mb-1">Yangi PIN kod (kamida 4 belgi)</label>
+              <input
+                type="password"
+                inputMode="numeric"
+                autoFocus
+                value=${newPinField}
+                onInput=${(e) => setNewPinField(e.target.value)}
+                placeholder="Yangi PIN kiriting"
+                class="w-full tg-secondary tg-text px-3.5 py-2.5 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+            </div>
+            ${pinModalError &&
+            html`<div class="text-xs text-rose-500 font-semibold">${pinModalError}</div>`}
+            <button
+              type="submit"
+              disabled=${pinModalLoading}
+              class="w-full py-3 rounded-xl bg-blue-600 text-white font-bold text-sm disabled:opacity-60"
+            >
+              ${pinModalLoading ? "Saqlanmoqda..." : "Yangi PIN ni saqlash"}
             </button>
           </form>
         </div>
