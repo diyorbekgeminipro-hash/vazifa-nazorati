@@ -1,11 +1,21 @@
 /**
- * Vazifa Nazorati — Data Persistence Layer (localStorage)
+ * Vazifa Nazorati — Data Persistence & Supabase Cloud Sync Layer
  *
- * All data operations are isolated here so migrating later to a REST backend
- * or window.Telegram.WebApp.CloudStorage only requires changing this file.
+ * - Offline-first localStorage cache for instant UI
+ * - Automatic Supabase Cloud sync via secure RPCs (vn_teacher_load / vn_teacher_sync)
+ * - Parent/Student read-only portal via 6-character parentCode (vn_get_parent_portal)
  */
 
-const STORAGE_KEY = "vazifa_nazorati_v1";
+const STORAGE_KEY = "vazifa_nazorati_v2";
+const AUTH_KEY = "vazifa_nazorati_auth_v1";
+
+export const SUPABASE_URL = "https://yuownvvwtexuwltgfphq.supabase.co";
+export const SUPABASE_PUBLISHABLE_KEY =
+  "sb_publishable_K8iFz9labfV7hb1UCLSLig_uFayQ9Zd";
+
+export const BOT_USERNAME = "H_Wcheck_bot";
+export const MINIAPP_PUBLIC_URL =
+  "https://diyorbekgeminipro-hash.github.io/vazifa-nazorati/";
 
 export const STATUS_CONFIG = {
   done: { key: "done", label: "Bajardi", emoji: "✅", short: "Bajardi" },
@@ -41,6 +51,25 @@ export function createId(prefix = "id") {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+export function generateParentCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let out = "";
+  for (let i = 0; i < 6; i++) {
+    out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+}
+
+function ensureParentCodes(groups) {
+  return (groups || []).map((g) => ({
+    ...g,
+    students: (g.students || []).map((st) => ({
+      ...st,
+      parentCode: st.parentCode || generateParentCode(),
+    })),
+  }));
+}
+
 function createInitialData() {
   const today = getTodayIso();
   const yesterday = shiftDateIso(today, -1);
@@ -55,39 +84,38 @@ function createInitialData() {
       id: g1,
       name: "Foundation",
       students: [
-        { id: "st_f1", name: "Abdullayev Azizbek" },
-        { id: "st_f2", name: "Karimova Madinabonu" },
-        { id: "st_f3", name: "Tursunov Sardorbek" },
-        { id: "st_f4", name: "Rahmonova Mohinur" },
-        { id: "st_f5", name: "Mirzayev Javohir" },
-        { id: "st_f6", name: "Aliyeva Ma'sumaxon" },
+        { id: "st_f1", name: "Abdullayev Azizbek", parentCode: "AZI201" },
+        { id: "st_f2", name: "Karimova Madinabonu", parentCode: "MAD202" },
+        { id: "st_f3", name: "Tursunov Sardorbek", parentCode: "SAR203" },
+        { id: "st_f4", name: "Rahmonova Mohinur", parentCode: "MOH204" },
+        { id: "st_f5", name: "Mirzayev Javohir", parentCode: "JAV205" },
+        { id: "st_f6", name: "Aliyeva Ma'sumaxon", parentCode: "MAS206" },
       ],
     },
     {
       id: g2,
       name: "Intermediate",
       students: [
-        { id: "st_i1", name: "Ahmadaliyev Zinnur" },
-        { id: "st_i2", name: "Ahmadjonova Shahrizoda" },
-        { id: "st_i3", name: "Eraliyev Akbarshoh" },
-        { id: "st_i4", name: "Fazliddinova Shahrizoda" },
-        { id: "st_i5", name: "Abdufattoyev Fathullo" },
+        { id: "st_i1", name: "Ahmadaliyev Zinnur", parentCode: "ZIN301" },
+        { id: "st_i2", name: "Ahmadjonova Shahrizoda", parentCode: "SHA302" },
+        { id: "st_i3", name: "Eraliyev Akbarshoh", parentCode: "AKB303" },
+        { id: "st_i4", name: "Fazliddinova Shahrizoda", parentCode: "FAZ304" },
+        { id: "st_i5", name: "Abdufattoyev Fathullo", parentCode: "FAT305" },
       ],
     },
     {
       id: g3,
       name: "8-sinf",
       students: [
-        { id: "st_81", name: "Qodirov Bekzod" },
-        { id: "st_82", name: "Saidova Nilufar" },
-        { id: "st_83", name: "Usmonov Jasurbek" },
-        { id: "st_84", name: "Xolmatova Sevinch" },
-        { id: "st_85", name: "Nazarov Dostonbek" },
+        { id: "st_81", name: "Qodirov Bekzod", parentCode: "BEK801" },
+        { id: "st_82", name: "Saidova Nilufar", parentCode: "NIL802" },
+        { id: "st_83", name: "Usmonov Jasurbek", parentCode: "JAS803" },
+        { id: "st_84", name: "Xolmatova Sevinch", parentCode: "SEV804" },
+        { id: "st_85", name: "Nazarov Dostonbek", parentCode: "DOS805" },
       ],
     },
   ];
 
-  // Seed 2 recent days of records so Statistics & Reports look meaningful right away
   const records = {
     [`${g1}__${twoDaysAgo}`]: {
       st_f1: { status: "done", note: "Juda yaxshi" },
@@ -123,7 +151,9 @@ function createInitialData() {
 
 export function loadState() {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
+    const raw =
+      window.localStorage.getItem(STORAGE_KEY) ||
+      window.localStorage.getItem("vazifa_nazorati_v1");
     if (!raw) {
       const initial = createInitialData();
       saveState(initial);
@@ -135,11 +165,12 @@ export function loadState() {
       saveState(initial);
       return initial;
     }
+    const groups = ensureParentCodes(parsed.groups);
     return {
-      groups: parsed.groups,
+      groups,
       records: parsed.records || {},
       selectedGroupId:
-        parsed.selectedGroupId || (parsed.groups[0] ? parsed.groups[0].id : null),
+        parsed.selectedGroupId || (groups[0] ? groups[0].id : null),
     };
   } catch {
     return createInitialData();
@@ -154,10 +185,134 @@ export function saveState(nextState) {
   }
 }
 
+export function loadAuthSession() {
+  try {
+    const raw = window.localStorage.getItem(AUTH_KEY);
+    return raw ? JSON.parse(raw) : { mode: null, teacherPin: "", parentCode: "" };
+  } catch {
+    return { mode: null, teacherPin: "", parentCode: "" };
+  }
+}
+
+export function saveAuthSession(session) {
+  try {
+    window.localStorage.setItem(AUTH_KEY, JSON.stringify(session));
+  } catch {
+    // ignore
+  }
+}
+
 export function getRecordKey(groupId, dateIso) {
   return `${groupId}__${dateIso}`;
 }
 
 export function getDayRecords(state, groupId, dateIso) {
   return state.records[getRecordKey(groupId, dateIso)] || {};
+}
+
+// ---------------------------------------------------------------------------
+// Supabase RPC Helpers
+// ---------------------------------------------------------------------------
+async function callSupabaseRpc(fnName, body) {
+  const res = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${fnName}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+    },
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => "");
+    throw new Error(`Supabase RPC error (${res.status}): ${errText}`);
+  }
+  return res.json();
+}
+
+export async function cloudTeacherLoad(pin) {
+  const res = await callSupabaseRpc("vn_teacher_load", { p_pin: pin });
+  if (!res || !res.ok) {
+    throw new Error((res && res.error) || "PIN noto'g'ri");
+  }
+
+  // Convert flat records array back into { "groupId__date": { studentId: { status, note } } }
+  const recordsMap = {};
+  (res.records || []).forEach((r) => {
+    const key = getRecordKey(r.group_id, r.record_date);
+    if (!recordsMap[key]) recordsMap[key] = {};
+    recordsMap[key][r.student_id] = {
+      status: r.status || null,
+      note: r.note || "",
+    };
+  });
+
+  return {
+    groups: ensureParentCodes(res.groups || []),
+    records: recordsMap,
+  };
+}
+
+export async function cloudTeacherSync(pin, state) {
+  const flatRecords = [];
+  Object.entries(state.records || {}).forEach(([key, dayObj]) => {
+    const [group_id, record_date] = key.split("__");
+    if (!group_id || !record_date) return;
+    Object.entries(dayObj || {}).forEach(([student_id, rec]) => {
+      if (!rec) return;
+      flatRecords.push({
+        group_id,
+        student_id,
+        record_date,
+        status: rec.status || null,
+        note: rec.note || "",
+      });
+    });
+  });
+
+  const res = await callSupabaseRpc("vn_teacher_sync", {
+    p_pin: pin,
+    p_groups: state.groups || [],
+    p_records: flatRecords,
+  });
+
+  if (!res || !res.ok) {
+    throw new Error((res && res.error) || "Cloud saqlashda xato");
+  }
+  return res;
+}
+
+export async function cloudGetParentPortal(code) {
+  const res = await callSupabaseRpc("vn_get_parent_portal", {
+    p_code: String(code || "").trim().toUpperCase(),
+  });
+  if (!res || !res.ok) {
+    throw new Error((res && res.error) || "Bunday o'quvchi kodi topilmadi");
+  }
+  return res;
+}
+
+export async function cloudChangeTeacherPin(oldPin, newPin) {
+  const res = await callSupabaseRpc("vn_change_pin", {
+    p_old_pin: oldPin,
+    p_new_pin: newPin,
+  });
+  if (!res || !res.ok) {
+    throw new Error((res && res.error) || "PIN o'zgartirishda xato");
+  }
+  return res;
+}
+
+export function buildParentShareText(student, groupName) {
+  const webLink = `${MINIAPP_PUBLIC_URL}?code=${student.parentCode}`;
+  return (
+    `Assalomu alaykum! 👋\n` +
+    `👤 O'quvchi: ${student.name} (${groupName})\n` +
+    `🔑 Ota-ona kodi: ${student.parentCode}\n\n` +
+    `Farzandingizning uy vazifalarini jonli ko'rib borish uchun:\n` +
+    `1️⃣ @${BOT_USERNAME} botiga kiring va "Vazifa Nazorati" tugmasini bosing\n` +
+    `2️⃣ "Ota-ona" bo'limiga kirib ${student.parentCode} kodini yozing\n\n` +
+    `Yoki to'g'ridan-to'g'ri havola:\n${webLink}`
+  );
 }

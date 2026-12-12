@@ -1,15 +1,22 @@
-import React, { useEffect, useMemo, useState } from "https://esm.sh/react@18.3.1";
+import React, { useEffect, useMemo, useRef, useState } from "https://esm.sh/react@18.3.1";
 import { createRoot } from "https://esm.sh/react-dom@18.3.1/client";
 import htm from "https://esm.sh/htm@3.1.1";
 
 import {
   QUICK_NOTES,
   STATUS_CONFIG,
+  buildParentShareText,
+  cloudGetParentPortal,
+  cloudTeacherLoad,
+  cloudTeacherSync,
   createId,
+  generateParentCode,
   getDayRecords,
   getRecordKey,
   getTodayIso,
+  loadAuthSession,
   loadState,
+  saveAuthSession,
   saveState,
 } from "./storage.js";
 
@@ -39,6 +46,20 @@ function triggerHaptic(style = "light") {
   } catch {
     // Ignore outside Telegram
   }
+}
+
+function getDeepLinkCode() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const urlCode = params.get("code");
+    if (urlCode && urlCode.trim()) return urlCode.trim().toUpperCase();
+    const tg = getTelegramWebApp();
+    const startParam = tg && tg.initDataUnsafe && tg.initDataUnsafe.start_param;
+    if (startParam && startParam.trim()) return startParam.trim().toUpperCase();
+  } catch {
+    // ignore
+  }
+  return "";
 }
 
 function applyTelegramTheme(isDarkOverride = null) {
@@ -72,6 +93,21 @@ function applyTelegramTheme(isDarkOverride = null) {
   return isDark;
 }
 
+async function copyTextSafe(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    document.body.removeChild(ta);
+    return true;
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Icons
 // ---------------------------------------------------------------------------
@@ -102,20 +138,52 @@ function TabIcon({ name }) {
 // Main App Component
 // ---------------------------------------------------------------------------
 function App() {
+  const initialDeepCode = useMemo(() => getDeepLinkCode(), []);
+  const initialSession = useMemo(() => loadAuthSession(), []);
+
+  // Auth / Role state: 'welcome' | 'teacher' | 'parent'
+  const [appMode, setAppMode] = useState(() => {
+    if (initialDeepCode) return "parent";
+    if (initialSession.mode === "teacher" && initialSession.teacherPin) return "teacher";
+    if (initialSession.mode === "parent" && initialSession.parentCode) return "parent";
+    return "welcome";
+  });
+  const [teacherPin, setTeacherPin] = useState(() => initialSession.teacherPin || "");
+  const [parentCode, setParentCode] = useState(
+    () => initialDeepCode || initialSession.parentCode || ""
+  );
+
+  // Welcome form inputs
+  const [welcomeTab, setWelcomeTab] = useState("parent"); // 'parent' | 'teacher'
+  const [codeInput, setCodeInput] = useState(initialDeepCode || "");
+  const [pinInput, setPinInput] = useState("");
+  const [authError, setAuthError] = useState("");
+  const [authLoading, setAuthLoading] = useState(false);
+
+  // Parent Portal state
+  const [parentData, setParentData] = useState(null);
+  const [parentLoading, setParentLoading] = useState(false);
+  const [parentError, setParentError] = useState("");
+
+  // Teacher app state
   const [data, setData] = useState(() => loadState());
-  const [activeTab, setActiveTab] = useState("check"); // 'check' | 'groups' | 'stats' | 'report'
+  const [cloudStatus, setCloudStatus] = useState("idle"); // 'idle' | 'syncing' | 'synced' | 'offline'
+  const [activeTab, setActiveTab] = useState("check");
   const [selectedDate, setSelectedDate] = useState(() => getTodayIso());
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState("all"); // 'all' | 'done' | 'partial' | 'missed' | 'absent'
+  const [statusFilter, setStatusFilter] = useState("all");
   const [onlyUnfinishedReport, setOnlyUnfinishedReport] = useState(false);
   const [isDark, setIsDark] = useState(false);
   const [toast, setToast] = useState("");
 
   // Modals state for Groups tab
-  const [groupModal, setGroupModal] = useState(null); // { mode: 'add' | 'edit', group?: {} }
+  const [groupModal, setGroupModal] = useState(null);
   const [groupNameInput, setGroupNameInput] = useState("");
-  const [studentModal, setStudentModal] = useState(null); // { mode: 'single' | 'bulk' | 'edit', groupId, student?: {} }
+  const [studentModal, setStudentModal] = useState(null);
   const [studentInput, setStudentInput] = useState("");
+
+  const syncTimerRef = useRef(null);
+  const skipNextSyncRef = useRef(true);
 
   // Initialize Telegram WebApp SDK
   useEffect(() => {
@@ -133,10 +201,88 @@ function App() {
     }
   }, []);
 
-  // Persist to localStorage on every state update
+  // Load teacher data from Supabase Cloud when entering teacher mode
+  useEffect(() => {
+    if (appMode !== "teacher" || !teacherPin) return;
+    let cancelled = false;
+    (async () => {
+      setCloudStatus("syncing");
+      try {
+        const cloud = await cloudTeacherLoad(teacherPin);
+        if (cancelled) return;
+        if (cloud.groups && cloud.groups.length > 0) {
+          skipNextSyncRef.current = true;
+          setData((prev) => ({
+            groups: cloud.groups,
+            records: cloud.records,
+            selectedGroupId:
+              cloud.groups.find((g) => g.id === prev.selectedGroupId)?.id ||
+              cloud.groups[0].id,
+          }));
+          setCloudStatus("synced");
+        } else {
+          // First time: seed cloud with local data
+          await cloudTeacherSync(teacherPin, data);
+          if (!cancelled) setCloudStatus("synced");
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.warn("Cloud load warning:", err.message);
+          setCloudStatus("offline");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [appMode, teacherPin]);
+
+  // Persist locally + debounced cloud sync in teacher mode
   useEffect(() => {
     saveState(data);
-  }, [data]);
+    if (appMode !== "teacher" || !teacherPin) return;
+    if (skipNextSyncRef.current) {
+      skipNextSyncRef.current = false;
+      return;
+    }
+    setCloudStatus("syncing");
+    clearTimeout(syncTimerRef.current);
+    syncTimerRef.current = setTimeout(async () => {
+      try {
+        await cloudTeacherSync(teacherPin, data);
+        setCloudStatus("synced");
+      } catch (err) {
+        console.warn("Cloud sync failed:", err.message);
+        setCloudStatus("offline");
+      }
+    }, 650);
+    return () => clearTimeout(syncTimerRef.current);
+  }, [data, appMode, teacherPin]);
+
+  // Load Parent Portal when in parent mode
+  async function fetchParentPortal(codeToLoad) {
+    const clean = String(codeToLoad || "").trim().toUpperCase();
+    if (!clean) return;
+    setParentLoading(true);
+    setParentError("");
+    try {
+      const res = await cloudGetParentPortal(clean);
+      setParentData(res);
+      setParentCode(clean);
+      saveAuthSession({ mode: "parent", teacherPin: "", parentCode: clean });
+    } catch (err) {
+      setParentError(err.message || "Ma'lumot topilmadi");
+      setParentData(null);
+    } finally {
+      setParentLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (appMode === "parent" && parentCode) {
+      fetchParentPortal(parentCode);
+    }
+  }, [appMode]);
 
   function showToast(message) {
     setToast(message);
@@ -151,6 +297,83 @@ function App() {
     applyTelegramTheme(next);
   }
 
+  function handleLogout() {
+    triggerHaptic("light");
+    saveAuthSession({ mode: null, teacherPin: "", parentCode: "" });
+    setTeacherPin("");
+    setParentCode("");
+    setParentData(null);
+    setAppMode("welcome");
+  }
+
+  async function handleParentLoginSubmit(e) {
+    e.preventDefault();
+    const clean = codeInput.trim().toUpperCase();
+    if (!clean) {
+      setAuthError("O'quvchi kodini kiriting");
+      return;
+    }
+    triggerHaptic("light");
+    setAuthLoading(true);
+    setAuthError("");
+    try {
+      const res = await cloudGetParentPortal(clean);
+      setParentData(res);
+      setParentCode(clean);
+      saveAuthSession({ mode: "parent", teacherPin: "", parentCode: clean });
+      setAppMode("parent");
+    } catch (err) {
+      setAuthError(err.message || "Bunday kod topilmadi. O'qituvchingizdan kodni tekshiring.");
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleTeacherLoginSubmit(e) {
+    e.preventDefault();
+    const pin = pinInput.trim();
+    if (!pin) {
+      setAuthError("O'qituvchi PIN kodini kiriting");
+      return;
+    }
+    triggerHaptic("light");
+    setAuthLoading(true);
+    setAuthError("");
+    try {
+      const cloud = await cloudTeacherLoad(pin);
+      if (cloud.groups && cloud.groups.length > 0) {
+        skipNextSyncRef.current = true;
+        setData({
+          groups: cloud.groups,
+          records: cloud.records,
+          selectedGroupId: cloud.groups[0].id,
+        });
+      } else {
+        await cloudTeacherSync(pin, data);
+      }
+      setTeacherPin(pin);
+      saveAuthSession({ mode: "teacher", teacherPin: pin, parentCode: "" });
+      setCloudStatus("synced");
+      setAppMode("teacher");
+    } catch (err) {
+      // Allow local offline fallback if Supabase SQL hasn't been executed yet and user enters default PIN 2026
+      if (String(err.message).includes("404") && pin === "2026") {
+        setTeacherPin(pin);
+        saveAuthSession({ mode: "teacher", teacherPin: pin, parentCode: "" });
+        setCloudStatus("offline");
+        setAppMode("teacher");
+        showToast("Lokal rejimda ochildi (Supabase SQL hali ishlatilmagan)");
+      } else {
+        setAuthError(err.message || "PIN kod noto'g'ri");
+      }
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Teacher Computed Data
+  // -------------------------------------------------------------------------
   const activeGroup = useMemo(() => {
     return (
       data.groups.find((g) => g.id === data.selectedGroupId) ||
@@ -166,7 +389,6 @@ function App() {
     [data, activeGroupId, selectedDate]
   );
 
-  // Daily summary stats
   const dailyStats = useMemo(() => {
     const counts = { done: 0, partial: 0, missed: 0, absent: 0, unmarked: 0 };
     students.forEach((st) => {
@@ -183,7 +405,6 @@ function App() {
     return { ...counts, total: students.length, completionPct };
   }, [students, dayRecords]);
 
-  // Filtered students for Tekshirish tab
   const filteredStudents = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return students.filter((st) => {
@@ -318,7 +539,7 @@ function App() {
     triggerHaptic("light");
 
     if (studentModal.mode === "single") {
-      const newSt = { id: createId("st"), name: raw };
+      const newSt = { id: createId("st"), name: raw, parentCode: generateParentCode() };
       setData((prev) => ({
         ...prev,
         groups: prev.groups.map((g) =>
@@ -334,7 +555,11 @@ function App() {
         .map((l) => l.trim())
         .filter(Boolean);
       if (lines.length === 0) return;
-      const newStudents = lines.map((name) => ({ id: createId("st"), name }));
+      const newStudents = lines.map((name) => ({
+        id: createId("st"),
+        name,
+        parentCode: generateParentCode(),
+      }));
       setData((prev) => ({
         ...prev,
         groups: prev.groups.map((g) =>
@@ -379,7 +604,14 @@ function App() {
     showToast("O'quvchi o'chirildi");
   }
 
-  // Group Statistics Calculation (Statistika tab)
+  async function handleShareStudentWithParent(student, groupName) {
+    triggerHaptic("light");
+    const msg = buildParentShareText(student, groupName);
+    await copyTextSafe(msg);
+    showToast(`Ota-ona taklifi nusxalandi (${student.parentCode}) 📤`);
+  }
+
+  // Group Statistics Calculation
   const groupStats = useMemo(() => {
     if (!activeGroup) {
       return { checkedDays: 0, avgCompletion: 0, rankings: [] };
@@ -441,7 +673,7 @@ function App() {
     return { checkedDays, avgCompletion, rankings };
   }, [activeGroup, data.records]);
 
-  // Formatted Report Text (Hisobot tab)
+  // Formatted Report Text
   const reportText = useMemo(() => {
     if (!activeGroup) return "Guruh tanlanmagan.";
     const lines = [
@@ -486,18 +718,8 @@ function App() {
 
   async function handleCopyReport() {
     triggerHaptic("light");
-    try {
-      await navigator.clipboard.writeText(reportText);
-      showToast("Hisobot nusxalandi 📋");
-    } catch {
-      const ta = document.createElement("textarea");
-      ta.value = reportText;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      document.body.removeChild(ta);
-      showToast("Hisobot nusxalandi 📋");
-    }
+    await copyTextSafe(reportText);
+    showToast("Hisobot nusxalandi 📋");
   }
 
   function handleExportCsv() {
@@ -534,7 +756,306 @@ function App() {
     showToast("CSV fayl yuklab olindi 📥");
   }
 
-  // Group Chips Selector (reused across Tekshirish, Statistika, Hisobot)
+  // -------------------------------------------------------------------------
+  // WELCOME / ROLE SELECTION SCREEN
+  // -------------------------------------------------------------------------
+  if (appMode === "welcome") {
+    return html`
+      <div class="app-container flex flex-col justify-between p-5">
+        <div class="flex justify-end">
+          <button
+            type="button"
+            onClick=${toggleTheme}
+            class="w-9 h-9 rounded-xl tg-card flex items-center justify-center text-base"
+          >
+            ${isDark ? "☀️" : "🌙"}
+          </button>
+        </div>
+
+        <div class="space-y-5 my-auto py-6 animate-fade-up">
+          <div class="text-center space-y-2">
+            <div class="w-16 h-16 mx-auto rounded-2xl bg-blue-600 text-white flex items-center justify-center font-black text-3xl shadow-lg shadow-blue-500/30">
+              ✓
+            </div>
+            <h1 class="text-2xl font-black m-0">Vazifa Nazorati</h1>
+            <p class="text-sm tg-hint m-0">
+              O'quvchilarning uy vazifalari va kunlik natijalari
+            </p>
+          </div>
+
+          <div class="tg-card rounded-3xl p-4 shadow-sm space-y-4">
+            <div class="grid grid-cols-2 gap-1.5 p-1 rounded-2xl tg-secondary">
+              <button
+                type="button"
+                onClick=${() => {
+                  setWelcomeTab("parent");
+                  setAuthError("");
+                }}
+                class=${`py-2.5 rounded-xl text-xs font-extrabold transition-all ${
+                  welcomeTab === "parent"
+                    ? "bg-blue-600 text-white shadow-sm"
+                    : "tg-hint"
+                }`}
+              >
+                👨‍👩‍👧 Ota-ona / O'quvchi
+              </button>
+              <button
+                type="button"
+                onClick=${() => {
+                  setWelcomeTab("teacher");
+                  setAuthError("");
+                }}
+                class=${`py-2.5 rounded-xl text-xs font-extrabold transition-all ${
+                  welcomeTab === "teacher"
+                    ? "bg-blue-600 text-white shadow-sm"
+                    : "tg-hint"
+                }`}
+              >
+                👨‍🏫 O'qituvchi
+              </button>
+            </div>
+
+            ${welcomeTab === "parent"
+              ? html`
+                  <form onSubmit=${handleParentLoginSubmit} class="space-y-3">
+                    <div>
+                      <label class="block text-xs font-bold tg-hint mb-1.5">
+                        Farzandingizning 6 xonali kodini kiriting
+                      </label>
+                      <input
+                        type="text"
+                        value=${codeInput}
+                        onInput=${(e) => setCodeInput(e.target.value.toUpperCase())}
+                        placeholder="Masalan: AZI201"
+                        maxLength="10"
+                        class="w-full tg-secondary tg-text text-center tracking-widest uppercase font-extrabold text-lg py-3 px-4 rounded-xl outline-none focus:ring-2 focus:ring-blue-500/40"
+                      />
+                    </div>
+                    ${authError &&
+                    html`<div class="text-xs text-rose-500 font-semibold text-center">${authError}</div>`}
+                    <button
+                      type="submit"
+                      disabled=${authLoading}
+                      class="w-full py-3.5 rounded-xl bg-blue-600 text-white font-extrabold text-sm shadow-sm active:scale-95 transition-transform disabled:opacity-60"
+                    >
+                      ${authLoading ? "Tekshirilmoqda..." : "Natijalarni ko'rish"}
+                    </button>
+                    <p class="text-[11px] tg-hint text-center m-0">
+                      Kodni o'qituvchingizdan oling (bir marta kiritilsa, ilova eslab qoladi).
+                    </p>
+                  </form>
+                `
+              : html`
+                  <form onSubmit=${handleTeacherLoginSubmit} class="space-y-3">
+                    <div>
+                      <label class="block text-xs font-bold tg-hint mb-1.5">
+                        O'qituvchi PIN kodi
+                      </label>
+                      <input
+                        type="password"
+                        inputMode="numeric"
+                        value=${pinInput}
+                        onInput=${(e) => setPinInput(e.target.value)}
+                        placeholder="••••"
+                        class="w-full tg-secondary tg-text text-center tracking-widest font-extrabold text-lg py-3 px-4 rounded-xl outline-none focus:ring-2 focus:ring-blue-500/40"
+                      />
+                    </div>
+                    ${authError &&
+                    html`<div class="text-xs text-rose-500 font-semibold text-center">${authError}</div>`}
+                    <button
+                      type="submit"
+                      disabled=${authLoading}
+                      class="w-full py-3.5 rounded-xl bg-blue-600 text-white font-extrabold text-sm shadow-sm active:scale-95 transition-transform disabled:opacity-60"
+                    >
+                      ${authLoading ? "Kirilmoqda..." : "O'qituvchi sifatida kirish"}
+                    </button>
+                    <p class="text-[11px] tg-hint text-center m-0">
+                      Boshlang'ich PIN kod: <b>2026</b>
+                    </p>
+                  </form>
+                `}
+          </div>
+        </div>
+
+        <div class="text-center text-[11px] tg-hint">
+          Vazifa Nazorati · Cloud sinxronizatsiya
+        </div>
+      </div>
+    `;
+  }
+
+  // -------------------------------------------------------------------------
+  // PARENT / STUDENT PORTAL SCREEN
+  // -------------------------------------------------------------------------
+  if (appMode === "parent") {
+    const todayIso = getTodayIso();
+    const todayRec = parentData?.records?.find((r) => r.date === todayIso) || null;
+    const st = parentData?.student;
+    const stats = parentData?.stats;
+
+    return html`
+      <div class="app-container flex flex-col">
+        <header class="sticky top-0 z-20 backdrop-blur-md bg-white/85 dark:bg-slate-900/85 border-b border-slate-200/70 dark:border-slate-800 px-4 py-3 flex items-center justify-between">
+          <div class="flex items-center gap-2.5">
+            <div class="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-black text-base">
+              ✓
+            </div>
+            <div>
+              <h1 class="text-[15px] font-extrabold leading-tight m-0">Ota-ona kabineti</h1>
+              <div class="text-[11px] tg-hint">Kod: ${parentCode}</div>
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick=${() => fetchParentPortal(parentCode)}
+              class="px-2.5 h-9 rounded-xl tg-secondary text-xs font-bold active:scale-95"
+              title="Yangilash"
+            >
+              🔄
+            </button>
+            <button
+              type="button"
+              onClick=${toggleTheme}
+              class="w-9 h-9 rounded-xl tg-secondary flex items-center justify-center text-sm"
+            >
+              ${isDark ? "☀️" : "🌙"}
+            </button>
+            <button
+              type="button"
+              onClick=${handleLogout}
+              class="px-2.5 h-9 rounded-xl tg-secondary text-xs font-bold"
+              title="Chiqish"
+            >
+              Chiqish
+            </button>
+          </div>
+        </header>
+
+        <main class="flex-1 px-3.5 pt-3.5 pb-10 space-y-3 animate-fade-up">
+          ${parentLoading
+            ? html`<div class="tg-card rounded-2xl p-10 text-center text-sm tg-hint">Cloud'dan yuklanmoqda...</div>`
+            : parentError
+            ? html`
+                <div class="tg-card rounded-2xl p-6 text-center space-y-3">
+                  <div class="text-sm font-bold text-rose-500">${parentError}</div>
+                  <button
+                    type="button"
+                    onClick=${handleLogout}
+                    class="px-4 py-2.5 rounded-xl bg-blue-600 text-white text-xs font-bold"
+                  >
+                    Boshqa kod kiritish
+                  </button>
+                </div>
+              `
+            : st &&
+              html`
+                <!-- Hero Card -->
+                <div class="rounded-3xl p-5 bg-gradient-to-br from-slate-900 to-blue-950 text-white shadow-md space-y-4">
+                  <div class="flex items-start justify-between gap-2">
+                    <div>
+                      <div class="text-xs text-blue-200 font-semibold">${st.group_name}</div>
+                      <div class="text-xl font-black mt-0.5">${st.name}</div>
+                    </div>
+                    ${stats.evaluated > 0 && stats.pct < 50
+                      ? html`<span class="px-2.5 py-1 rounded-full bg-rose-500/25 text-rose-200 text-[11px] font-extrabold">⚠️ Nazorat kerak</span>`
+                      : html`<span class="px-2.5 py-1 rounded-full bg-emerald-500/25 text-emerald-200 text-[11px] font-extrabold">☁️ Jonli</span>`}
+                  </div>
+
+                  <div class="grid grid-cols-3 gap-2">
+                    <div class="rounded-2xl bg-white/10 p-3 text-center">
+                      <div class="text-xl font-black text-emerald-300">${stats.pct}%</div>
+                      <div class="text-[11px] text-slate-300 mt-0.5">Bajarilish</div>
+                    </div>
+                    <div class="rounded-2xl bg-white/10 p-3 text-center">
+                      <div class="text-xl font-black text-amber-300">#${stats.rank}</div>
+                      <div class="text-[11px] text-slate-300 mt-0.5">${stats.group_size} tadan o'rin</div>
+                    </div>
+                    <div class="rounded-2xl bg-white/10 p-3 text-center">
+                      <div class="text-xl font-black text-sky-300">🔥 ${stats.streak}</div>
+                      <div class="text-[11px] text-slate-300 mt-0.5">Ketma-ket</div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Today's Status -->
+                <div class="tg-card rounded-2xl p-4 shadow-sm space-y-2">
+                  <div class="flex items-center justify-between">
+                    <span class="text-xs font-bold uppercase tracking-wider tg-hint">Bugungi holat</span>
+                    <span class="text-xs tg-hint">${formatUzDate(todayIso)}</span>
+                  </div>
+                  ${todayRec && STATUS_CONFIG[todayRec.status]
+                    ? html`
+                        <div class="flex items-center gap-3 pt-1">
+                          <div class="text-2xl">${STATUS_CONFIG[todayRec.status].emoji}</div>
+                          <div>
+                            <div class="font-extrabold text-base">${STATUS_CONFIG[todayRec.status].label}</div>
+                            ${todayRec.note &&
+                            html`<div class="text-xs tg-hint mt-0.5">💬 Izoh: "${todayRec.note}"</div>`}
+                          </div>
+                        </div>
+                      `
+                    : html`
+                        <div class="text-sm tg-hint py-1">
+                          Bugungi uy vazifasi hali tekshirilmagan.
+                        </div>
+                      `}
+                </div>
+
+                <!-- Summary Counts -->
+                <div class="grid grid-cols-4 gap-2 text-center text-xs">
+                  <div class="tg-card rounded-2xl py-2.5">
+                    <div class="font-black text-base text-emerald-600 dark:text-emerald-400">${stats.done}</div>
+                    <div class="tg-hint text-[11px]">✅ Bajardi</div>
+                  </div>
+                  <div class="tg-card rounded-2xl py-2.5">
+                    <div class="font-black text-base text-amber-600 dark:text-amber-400">${stats.partial}</div>
+                    <div class="tg-hint text-[11px]">⚠️ Chala</div>
+                  </div>
+                  <div class="tg-card rounded-2xl py-2.5">
+                    <div class="font-black text-base text-rose-600 dark:text-rose-400">${stats.missed}</div>
+                    <div class="tg-hint text-[11px]">❌ Yo'q</div>
+                  </div>
+                  <div class="tg-card rounded-2xl py-2.5">
+                    <div class="font-black text-base text-slate-500">${stats.absent}</div>
+                    <div class="tg-hint text-[11px]">➖ Kelmadi</div>
+                  </div>
+                </div>
+
+                <!-- Full History -->
+                <div class="tg-card rounded-2xl p-4 shadow-sm space-y-2.5">
+                  <h2 class="text-[15px] font-extrabold m-0">Uy vazifalari tarixi</h2>
+                  ${parentData.records.length === 0
+                    ? html`<div class="py-6 text-center text-sm tg-hint">Hali yozuvlar yo'q.</div>`
+                    : html`
+                        <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
+                          ${parentData.records.map((r) => {
+                            const cfg = STATUS_CONFIG[r.status] || { emoji: "⬜", label: "Belgilanmagan" };
+                            return html`
+                              <div key=${r.date} class="py-2.5 flex items-start justify-between gap-3">
+                                <div>
+                                  <div class="text-sm font-bold">${formatUzDate(r.date)}</div>
+                                  ${r.note &&
+                                  html`<div class="text-xs tg-hint mt-0.5">💬 ${r.note}</div>`}
+                                </div>
+                                <span class="shrink-0 px-2.5 py-1 rounded-xl tg-secondary text-xs font-bold">
+                                  ${cfg.emoji} ${cfg.label}
+                                </span>
+                              </div>
+                            `;
+                          })}
+                        </div>
+                      `}
+                </div>
+              `}
+        </main>
+      </div>
+    `;
+  }
+
+  // -------------------------------------------------------------------------
+  // TEACHER MODE RENDERERS
+  // -------------------------------------------------------------------------
   function renderGroupSelector() {
     if (data.groups.length === 0) {
       return html`
@@ -569,9 +1090,6 @@ function App() {
     `;
   }
 
-  // -------------------------------------------------------------------------
-  // Render Tabs
-  // -------------------------------------------------------------------------
   function renderCheckTab() {
     const filterItems = [
       { key: "all", label: `Hammasi (${dailyStats.total})` },
@@ -583,7 +1101,6 @@ function App() {
 
     return html`
       <div class="space-y-3 animate-fade-up">
-        <!-- Group & Date Bar -->
         ${renderGroupSelector()}
 
         <div class="tg-card rounded-2xl p-3.5 space-y-3 shadow-sm">
@@ -600,7 +1117,6 @@ function App() {
             />
           </div>
 
-          <!-- Progress Bar & Live Daily Stats -->
           <div>
             <div class="flex items-center justify-between text-xs mb-1.5">
               <span class="font-semibold tg-hint">Kunlik bajarilish</span>
@@ -631,7 +1147,6 @@ function App() {
           </div>
         </div>
 
-        <!-- Search + Bulk Done -->
         <div class="flex items-center gap-2">
           <div class="relative flex-1">
             <input
@@ -661,7 +1176,6 @@ function App() {
           </button>
         </div>
 
-        <!-- Status Filter Pills -->
         <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           ${filterItems.map(
             (f) => html`
@@ -684,7 +1198,6 @@ function App() {
           )}
         </div>
 
-        <!-- Student Cards -->
         <div class="space-y-2.5">
           ${filteredStudents.length === 0
             ? html`
@@ -742,7 +1255,6 @@ function App() {
                       `}
                     </div>
 
-                    <!-- 4 One-Tap Status Buttons -->
                     <div class="grid grid-cols-4 gap-1.5">
                       ${statusButtons.map((btn) => {
                         const isActive = rec.status === btn.key;
@@ -762,7 +1274,6 @@ function App() {
                       })}
                     </div>
 
-                    <!-- Note Input & Quick Note Chips -->
                     <div class="space-y-1.5 pt-0.5">
                       <input
                         type="text"
@@ -807,7 +1318,7 @@ function App() {
         <div class="flex items-center justify-between">
           <div>
             <h2 class="text-base font-extrabold">Guruhlar (${data.groups.length})</h2>
-            <p class="text-xs tg-hint">Guruhlar va o'quvchilar ro'yxatini boshqarish</p>
+            <p class="text-xs tg-hint">O'quvchilarni boshqarish va ota-onalarga kod ulashish</p>
           </div>
           <button
             type="button"
@@ -838,7 +1349,7 @@ function App() {
                     }}
                     class="px-2.5 py-1.5 rounded-lg tg-secondary text-xs font-semibold"
                   >
-                    ✏️ Tahrirlash
+                    ✏️
                   </button>
                   <button
                     type="button"
@@ -850,7 +1361,6 @@ function App() {
                 </div>
               </div>
 
-              <!-- 2 ways to add students -->
               <div class="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -874,25 +1384,37 @@ function App() {
                 </button>
               </div>
 
-              <!-- Students list -->
               <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
                 ${g.students.length === 0
                   ? html`<div class="py-3 text-center text-xs tg-hint">Hali o'quvchi qo'shilmagan</div>`
                   : g.students.map(
                       (st, idx) => html`
-                        <div key=${st.id} class="py-2 flex items-center justify-between gap-2">
-                          <div class="flex items-center gap-2 min-w-0">
-                            <span class="text-xs tg-hint w-5 text-right">${idx + 1}.</span>
-                            <span class="text-sm font-semibold truncate">${st.name}</span>
+                        <div key=${st.id} class="py-2.5 flex items-center justify-between gap-2">
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-1.5">
+                              <span class="text-xs tg-hint">${idx + 1}.</span>
+                              <span class="text-sm font-semibold truncate">${st.name}</span>
+                            </div>
+                            <div class="text-[11px] tg-hint mt-0.5 font-mono">
+                              🔑 Kod: <b>${st.parentCode}</b>
+                            </div>
                           </div>
                           <div class="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick=${() => handleShareStudentWithParent(st, g.name)}
+                              class="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold active:scale-95"
+                              title="Ota-onaga yuborish uchun nusxalash"
+                            >
+                              📤 Ota-ona
+                            </button>
                             <button
                               type="button"
                               onClick=${() => {
                                 setStudentInput(st.name);
                                 setStudentModal({ mode: "edit", groupId: g.id, student: st });
                               }}
-                              class="px-2 py-1 rounded-lg tg-secondary text-xs"
+                              class="px-2 py-1.5 rounded-lg tg-secondary text-xs"
                               title="Tahrirlash"
                             >
                               ✏️
@@ -900,7 +1422,7 @@ function App() {
                             <button
                               type="button"
                               onClick=${() => handleDeleteStudent(g.id, st)}
-                              class="px-2 py-1 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs"
+                              class="px-2 py-1.5 rounded-lg bg-rose-500/10 text-rose-600 dark:text-rose-400 text-xs"
                               title="O'chirish"
                             >
                               ✕
@@ -1065,9 +1587,6 @@ function App() {
     `;
   }
 
-  // -------------------------------------------------------------------------
-  // Shell Layout
-  // -------------------------------------------------------------------------
   const navTabs = [
     { id: "check", label: "Tekshirish", icon: "check" },
     { id: "groups", label: "Guruhlar", icon: "groups" },
@@ -1075,9 +1594,17 @@ function App() {
     { id: "report", label: "Hisobot", icon: "report" },
   ];
 
+  const syncLabel =
+    cloudStatus === "synced"
+      ? "☁️ Cloud"
+      : cloudStatus === "syncing"
+      ? "⏳ Saqlanmoqda"
+      : cloudStatus === "offline"
+      ? "⚠️ Lokal"
+      : "O'qituvchi";
+
   return html`
     <div class="app-container flex flex-col">
-      <!-- Top Header -->
       <header class="sticky top-0 z-20 backdrop-blur-md bg-white/85 dark:bg-slate-900/85 border-b border-slate-200/70 dark:border-slate-800 px-4 py-3 flex items-center justify-between">
         <div class="flex items-center gap-2.5">
           <div class="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center font-black text-base shadow-sm shadow-blue-500/30">
@@ -1085,28 +1612,36 @@ function App() {
           </div>
           <div>
             <h1 class="text-[16px] font-extrabold leading-tight m-0">Vazifa Nazorati</h1>
-            <div class="text-[11px] tg-hint">Uy vazifalari nazorati</div>
+            <div class="text-[11px] tg-hint">${syncLabel}</div>
           </div>
         </div>
-        <button
-          type="button"
-          onClick=${toggleTheme}
-          class="w-9 h-9 rounded-xl tg-secondary flex items-center justify-center text-base active:scale-95 transition-transform"
-          title="Yorug'/Qorong'u mavzu"
-        >
-          ${isDark ? "☀️" : "🌙"}
-        </button>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick=${toggleTheme}
+            class="w-9 h-9 rounded-xl tg-secondary flex items-center justify-center text-base active:scale-95 transition-transform"
+            title="Yorug'/Qorong'u mavzu"
+          >
+            ${isDark ? "☀️" : "🌙"}
+          </button>
+          <button
+            type="button"
+            onClick=${handleLogout}
+            class="px-2.5 h-9 rounded-xl tg-secondary text-xs font-bold active:scale-95"
+            title="Rejimni almashtirish"
+          >
+            Chiqish
+          </button>
+        </div>
       </header>
 
-      <!-- Main Body -->
-      <main class="flex-1 px-3.5 pt-3.5 pb-24">
+      <main class="flex-1 px-3.5 pt-3.5 pb-28">
         ${activeTab === "check" && renderCheckTab()}
         ${activeTab === "groups" && renderGroupsTab()}
         ${activeTab === "stats" && renderStatsTab()}
         ${activeTab === "report" && renderReportTab()}
       </main>
 
-      <!-- Bottom Navigation -->
       <nav class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[480px] z-30 tg-card border-t border-x-0 border-b-0 px-2 pt-1.5 pb-2.5 grid grid-cols-4">
         ${navTabs.map((t) => {
           const active = activeTab === t.id;
@@ -1129,7 +1664,6 @@ function App() {
         })}
       </nav>
 
-      <!-- Group Add/Edit Modal -->
       ${groupModal &&
       html`
         <div
@@ -1164,7 +1698,6 @@ function App() {
         </div>
       `}
 
-      <!-- Student Single / Bulk / Edit Modal -->
       ${studentModal &&
       html`
         <div
@@ -1219,7 +1752,6 @@ function App() {
         </div>
       `}
 
-      <!-- Toast -->
       ${toast &&
       html`
         <div class="fixed top-16 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold shadow-lg whitespace-nowrap animate-fade-up">
