@@ -19,7 +19,7 @@ import {
   loadState,
   saveAuthSession,
   saveState,
-} from "./storage.js";
+} from "./storage.js?v=3";
 
 const html = htm.bind(React.createElement);
 
