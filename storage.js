@@ -28,6 +28,13 @@ export const INITIAL_COINS = 100;
 export const COIN_PLUS_DELTAS = [5, 10, 15];
 export const COIN_MINUS_DELTAS = [-5, -10, -15];
 
+export const STATUS_AUTO_COINS = {
+  done: { delta: 5, reason: "Uy vazifasi: Bajardi" },
+  partial: { delta: -3, reason: "Uy vazifasi: Chala" },
+  missed: { delta: -5, reason: "Uy vazifasi: Bajarmadi" },
+  absent: { delta: 0, reason: "" },
+};
+
 export const QUICK_NOTES = [
   "Daftar qolib ketgan",
   "Yarmini qilgan",

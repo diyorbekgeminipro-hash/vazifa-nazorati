@@ -49,16 +49,22 @@ CREATE TABLE IF NOT EXISTS public.vn_records (
   PRIMARY KEY (student_id, record_date)
 );
 
--- 5. Coin transaction logs table (+5, +10, +15, -5, -10, -15)
+-- 5. Coin transaction logs table (manual +5/+10/+15/-5/-10/-15 & auto homework +5/-3/-5)
 CREATE TABLE IF NOT EXISTS public.vn_coin_logs (
   id TEXT PRIMARY KEY,
   group_id TEXT NOT NULL REFERENCES public.vn_groups(id) ON DELETE CASCADE,
   student_id TEXT NOT NULL REFERENCES public.vn_students(id) ON DELETE CASCADE,
-  delta INTEGER NOT NULL CHECK (delta IN (-15, -10, -5, 5, 10, 15)),
+  delta INTEGER NOT NULL CHECK (delta <> 0 AND delta BETWEEN -50 AND 50),
   reason TEXT NOT NULL DEFAULT '',
   log_date DATE NOT NULL DEFAULT CURRENT_DATE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Safe migration for existing databases: allow auto-coin deltas like -3
+ALTER TABLE public.vn_coin_logs
+  DROP CONSTRAINT IF EXISTS vn_coin_logs_delta_check;
+ALTER TABLE public.vn_coin_logs
+  ADD CONSTRAINT vn_coin_logs_delta_check CHECK (delta <> 0 AND delta BETWEEN -50 AND 50);
 
 -- Indexes for fast parent & teacher queries
 CREATE INDEX IF NOT EXISTS idx_vn_students_group_id ON public.vn_students(group_id);
@@ -487,7 +493,8 @@ BEGIN
   LOOP
     IF (v_log->>'student_id') = ANY(v_student_ids)
        AND (v_log->>'group_id') = ANY(v_group_ids)
-       AND COALESCE((v_log->>'delta')::integer, 0) IN (-15, -10, -5, 5, 10, 15) THEN
+       AND COALESCE((v_log->>'delta')::integer, 0) <> 0
+       AND COALESCE((v_log->>'delta')::integer, 0) BETWEEN -50 AND 50 THEN
       v_log_ids := array_append(v_log_ids, v_log->>'id');
       INSERT INTO public.vn_coin_logs (id, group_id, student_id, delta, reason, log_date, created_at)
       VALUES (
@@ -499,7 +506,11 @@ BEGIN
         COALESCE((v_log->>'log_date')::date, CURRENT_DATE),
         COALESCE((v_log->>'created_at')::timestamptz, now())
       )
-      ON CONFLICT (id) DO NOTHING;
+      ON CONFLICT (id) DO UPDATE SET
+        delta = EXCLUDED.delta,
+        reason = EXCLUDED.reason,
+        log_date = EXCLUDED.log_date,
+        created_at = EXCLUDED.created_at;
     END IF;
   END LOOP;
 

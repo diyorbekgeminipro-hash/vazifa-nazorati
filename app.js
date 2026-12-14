@@ -7,6 +7,7 @@ import {
   COIN_PLUS_DELTAS,
   INITIAL_COINS,
   QUICK_NOTES,
+  STATUS_AUTO_COINS,
   STATUS_CONFIG,
   buildParentShareText,
   cloudChangeTeacherPin,
@@ -23,7 +24,7 @@ import {
   saveAuthSession,
   saveState,
   shiftDateIso,
-} from "./storage.js?v=4";
+} from "./storage.js?v=5";
 
 const html = htm.bind(React.createElement);
 
@@ -576,25 +577,91 @@ function App() {
     setData((prev) => ({ ...prev, selectedGroupId: groupId }));
   }
 
+  function applyAutoStatusCoin(prevGroups, prevCoinLogs, groupId, dateIso, studentId, nextStatus) {
+    const autoLogId = `auto_hw_${studentId}_${dateIso}`;
+    const prevLogs = prevCoinLogs || [];
+    const existingLog = prevLogs.find((l) => l.id === autoLogId) || null;
+    const prevDelta = existingLog ? Number(existingLog.delta) || 0 : 0;
+    const autoCfg = nextStatus ? STATUS_AUTO_COINS[nextStatus] || null : null;
+    const nextDelta = autoCfg ? Number(autoCfg.delta) || 0 : 0;
+    const netDiff = nextDelta - prevDelta;
+
+    let updatedCoins = INITIAL_COINS;
+    const nextGroups = prevGroups.map((g) => {
+      if (g.id !== groupId) return g;
+      return {
+        ...g,
+        students: g.students.map((st) => {
+          if (st.id !== studentId) return st;
+          const current = st.coins ?? INITIAL_COINS;
+          updatedCoins = Math.max(0, current + netDiff);
+          return { ...st, coins: updatedCoins };
+        }),
+      };
+    });
+
+    const filteredLogs = prevLogs.filter((l) => l.id !== autoLogId);
+    const nextLogs =
+      nextDelta !== 0
+        ? [
+            {
+              id: autoLogId,
+              group_id: groupId,
+              student_id: studentId,
+              delta: nextDelta,
+              reason: autoCfg.reason,
+              log_date: dateIso,
+              created_at: new Date().toISOString(),
+            },
+            ...filteredLogs,
+          ].slice(0, 500)
+        : filteredLogs;
+
+    return { groups: nextGroups, coinLogs: nextLogs, nextDelta, netDiff, updatedCoins };
+  }
+
   function setStudentStatus(studentId, statusKey) {
     if (!activeGroupId) return;
     triggerHaptic("light");
     const recKey = getRecordKey(activeGroupId, selectedDate);
+    const targetSt = students.find((s) => s.id === studentId);
+    const prevRec = (data.records[recKey] || {})[studentId] || { status: null, note: "" };
+    const nextStatus = prevRec.status === statusKey ? null : statusKey;
+
     setData((prev) => {
       const prevDay = prev.records[recKey] || {};
       const existing = prevDay[studentId] || { status: null, note: "" };
-      const nextStatus = existing.status === statusKey ? null : statusKey;
+      const computedNext = existing.status === statusKey ? null : statusKey;
+      const coinRes = applyAutoStatusCoin(
+        prev.groups,
+        prev.coinLogs,
+        activeGroupId,
+        selectedDate,
+        studentId,
+        computedNext
+      );
+
       return {
         ...prev,
+        groups: coinRes.groups,
+        coinLogs: coinRes.coinLogs,
         records: {
           ...prev.records,
           [recKey]: {
             ...prevDay,
-            [studentId]: { ...existing, status: nextStatus },
+            [studentId]: { ...existing, status: computedNext },
           },
         },
       };
     });
+
+    const autoCfg = nextStatus ? STATUS_AUTO_COINS[nextStatus] : null;
+    if (targetSt && autoCfg && autoCfg.delta !== 0) {
+      const sign = autoCfg.delta > 0 ? "+" : "";
+      showToast(`${sign}${autoCfg.delta} 🪙 · ${targetSt.name}`);
+    } else if (targetSt && prevRec.status && STATUS_AUTO_COINS[prevRec.status]?.delta) {
+      showToast(`↩️ Coin qaytarildi · ${targetSt.name}`);
+    }
   }
 
   function setStudentNote(studentId, noteText) {
@@ -623,16 +690,32 @@ function App() {
     setData((prev) => {
       const prevDay = prev.records[recKey] || {};
       const nextDay = { ...prevDay };
+      let nextGroups = prev.groups;
+      let nextCoinLogs = prev.coinLogs || [];
+
       students.forEach((st) => {
         const existing = nextDay[st.id] || { status: null, note: "" };
         nextDay[st.id] = { ...existing, status: "done" };
+        const coinRes = applyAutoStatusCoin(
+          nextGroups,
+          nextCoinLogs,
+          activeGroupId,
+          selectedDate,
+          st.id,
+          "done"
+        );
+        nextGroups = coinRes.groups;
+        nextCoinLogs = coinRes.coinLogs;
       });
+
       return {
         ...prev,
+        groups: nextGroups,
+        coinLogs: nextCoinLogs,
         records: { ...prev.records, [recKey]: nextDay },
       };
     });
-    showToast("Barcha o'quvchilar ✅ Bajardi deb belgilandi");
+    showToast("Barcha o'quvchilar ✅ Bajardi (+5 🪙) deb belgilandi");
   }
 
   // Actions: Groups & Students CRUD
@@ -2198,6 +2281,7 @@ function App() {
                     <div class="grid grid-cols-4 gap-1.5">
                       ${statusButtons.map((btn) => {
                         const isActive = rec.status === btn.key;
+                        const autoDelta = STATUS_AUTO_COINS[btn.key]?.delta || 0;
                         return html`
                           <button
                             key=${btn.key}
@@ -2209,6 +2293,12 @@ function App() {
                           >
                             <span class="text-sm leading-none">${btn.emoji}</span>
                             <span>${btn.label}</span>
+                            ${autoDelta !== 0 &&
+                            html`
+                              <span class="text-[9px] font-extrabold opacity-80">
+                                ${autoDelta > 0 ? `+${autoDelta}` : autoDelta} 🪙
+                              </span>
+                            `}
                           </button>
                         `;
                       })}
