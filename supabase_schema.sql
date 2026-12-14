@@ -15,13 +15,45 @@ INSERT INTO public.vn_settings (key, value)
 VALUES ('teacher_pin', '2026')
 ON CONFLICT (key) DO NOTHING;
 
--- 2. Groups table
+-- 1b. Teachers table (multi-teacher accounts; Admin manages all teachers)
+CREATE TABLE IF NOT EXISTS public.vn_teachers (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  login TEXT NOT NULL,
+  password TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'teacher' CHECK (role IN ('admin', 'teacher')),
+  is_active BOOLEAN NOT NULL DEFAULT true,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_vn_teachers_login_lower
+  ON public.vn_teachers (lower(login));
+
+-- Seed main Admin account using existing teacher_pin (so existing admin keeps the same password!)
+INSERT INTO public.vn_teachers (id, name, login, password, role, is_active)
+VALUES (
+  'admin_main',
+  'Asosiy Ustoz (Admin)',
+  'admin',
+  COALESCE((SELECT value FROM public.vn_settings WHERE key = 'teacher_pin'), '2026'),
+  'admin',
+  true
+)
+ON CONFLICT (id) DO NOTHING;
+
+-- 2. Groups table (each group belongs to a specific teacher)
 CREATE TABLE IF NOT EXISTS public.vn_groups (
   id TEXT PRIMARY KEY,
+  teacher_id TEXT NOT NULL DEFAULT 'admin_main' REFERENCES public.vn_teachers(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   sort_order INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Safe migration for existing databases: attach all existing groups to admin_main
+ALTER TABLE public.vn_groups
+  ADD COLUMN IF NOT EXISTS teacher_id TEXT NOT NULL DEFAULT 'admin_main'
+  REFERENCES public.vn_teachers(id) ON DELETE CASCADE;
 
 -- 3. Students table (each student gets a unique 6-character parent_code and starts with 100 coins)
 CREATE TABLE IF NOT EXISTS public.vn_students (
@@ -67,6 +99,7 @@ ALTER TABLE public.vn_coin_logs
   ADD CONSTRAINT vn_coin_logs_delta_check CHECK (delta <> 0 AND delta BETWEEN -50 AND 50);
 
 -- Indexes for fast parent & teacher queries
+CREATE INDEX IF NOT EXISTS idx_vn_groups_teacher_id ON public.vn_groups(teacher_id);
 CREATE INDEX IF NOT EXISTS idx_vn_students_group_id ON public.vn_students(group_id);
 CREATE INDEX IF NOT EXISTS idx_vn_students_parent_code ON public.vn_students(parent_code);
 CREATE INDEX IF NOT EXISTS idx_vn_records_group_date ON public.vn_records(group_id, record_date DESC);
@@ -75,6 +108,7 @@ CREATE INDEX IF NOT EXISTS idx_vn_coin_logs_group_date ON public.vn_coin_logs(gr
 
 -- Enable Row Level Security (no direct public writes allowed)
 ALTER TABLE public.vn_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vn_teachers ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vn_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vn_students ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vn_records ENABLE ROW LEVEL SECURITY;
@@ -310,23 +344,41 @@ END;
 $$;
 
 -- ============================================================================
--- Secure RPC 2: Teacher Load (requires valid teacher PIN)
+-- Secure RPC 2: Teacher Load (multi-teacher: authenticates login + password)
 -- ============================================================================
-CREATE OR REPLACE FUNCTION public.vn_teacher_load(p_pin TEXT)
+DROP FUNCTION IF EXISTS public.vn_teacher_load(TEXT);
+
+CREATE OR REPLACE FUNCTION public.vn_teacher_load(
+  p_pin TEXT,
+  p_login TEXT DEFAULT 'admin'
+)
 RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_pin TEXT;
+  v_teacher RECORD;
+  v_login_clean TEXT;
   v_groups JSONB;
   v_records JSONB;
   v_coin_logs JSONB;
 BEGIN
-  SELECT value INTO v_pin FROM public.vn_settings WHERE key = 'teacher_pin';
-  IF v_pin IS NULL OR trim(p_pin) <> v_pin THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'PIN kod noto''g''ri');
+  v_login_clean := lower(trim(COALESCE(NULLIF(p_login, ''), 'admin')));
+
+  SELECT id, name, login, role, is_active
+  INTO v_teacher
+  FROM public.vn_teachers
+  WHERE lower(login) = v_login_clean
+    AND password = trim(COALESCE(p_pin, ''))
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Login yoki parol noto''g''ri');
+  END IF;
+
+  IF NOT v_teacher.is_active THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Ushbu ustoz akkounti vaqtincha bloklangan');
   END IF;
 
   SELECT COALESCE(
@@ -354,7 +406,8 @@ BEGIN
     '[]'::jsonb
   )
   INTO v_groups
-  FROM public.vn_groups g;
+  FROM public.vn_groups g
+  WHERE g.teacher_id = v_teacher.id;
 
   SELECT COALESCE(
     jsonb_agg(
@@ -369,7 +422,9 @@ BEGIN
     '[]'::jsonb
   )
   INTO v_records
-  FROM public.vn_records r;
+  FROM public.vn_records r
+  JOIN public.vn_groups g ON g.id = r.group_id
+  WHERE g.teacher_id = v_teacher.id;
 
   SELECT COALESCE(
     jsonb_agg(
@@ -386,10 +441,23 @@ BEGIN
     '[]'::jsonb
   )
   INTO v_coin_logs
-  FROM public.vn_coin_logs l;
+  FROM (
+    SELECT cl.id, cl.group_id, cl.student_id, cl.delta, cl.reason, cl.log_date, cl.created_at
+    FROM public.vn_coin_logs cl
+    JOIN public.vn_groups g ON g.id = cl.group_id
+    WHERE g.teacher_id = v_teacher.id
+    ORDER BY cl.created_at DESC, cl.id DESC
+    LIMIT 1000
+  ) l;
 
   RETURN jsonb_build_object(
     'ok', true,
+    'teacher', jsonb_build_object(
+      'id', v_teacher.id,
+      'name', v_teacher.name,
+      'login', v_teacher.login,
+      'role', v_teacher.role
+    ),
     'groups', v_groups,
     'records', v_records,
     'coin_logs', v_coin_logs
@@ -398,15 +466,17 @@ END;
 $$;
 
 -- ============================================================================
--- Secure RPC 3: Teacher Sync (requires valid teacher PIN)
+-- Secure RPC 3: Teacher Sync (strictly isolated to the authenticated teacher)
 -- ============================================================================
 DROP FUNCTION IF EXISTS public.vn_teacher_sync(TEXT, JSONB, JSONB);
+DROP FUNCTION IF EXISTS public.vn_teacher_sync(TEXT, JSONB, JSONB, JSONB);
 
 CREATE OR REPLACE FUNCTION public.vn_teacher_sync(
   p_pin TEXT,
   p_groups JSONB,
   p_records JSONB,
-  p_coin_logs JSONB DEFAULT '[]'::jsonb
+  p_coin_logs JSONB DEFAULT '[]'::jsonb,
+  p_login TEXT DEFAULT 'admin'
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -414,7 +484,8 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_pin TEXT;
+  v_teacher RECORD;
+  v_login_clean TEXT;
   v_grp JSONB;
   v_st JSONB;
   v_rec JSONB;
@@ -425,18 +496,41 @@ DECLARE
   v_student_ids TEXT[] := '{}';
   v_log_ids TEXT[] := '{}';
 BEGIN
-  SELECT value INTO v_pin FROM public.vn_settings WHERE key = 'teacher_pin';
-  IF v_pin IS NULL OR trim(p_pin) <> v_pin THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'PIN kod noto''g''ri');
+  v_login_clean := lower(trim(COALESCE(NULLIF(p_login, ''), 'admin')));
+
+  SELECT id, is_active
+  INTO v_teacher
+  FROM public.vn_teachers
+  WHERE lower(login) = v_login_clean
+    AND password = trim(COALESCE(p_pin, ''))
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Login yoki parol noto''g''ri');
   END IF;
 
-  -- Upsert groups and students
+  IF NOT v_teacher.is_active THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Akkount bloklangan');
+  END IF;
+
+  -- Upsert groups and students ONLY for this teacher
   FOR v_grp IN SELECT * FROM jsonb_array_elements(COALESCE(p_groups, '[]'::jsonb))
   LOOP
+    -- Prevent hijacking a group owned by another teacher
+    IF EXISTS (
+      SELECT 1 FROM public.vn_groups
+      WHERE id = (v_grp->>'id') AND teacher_id <> v_teacher.id
+    ) THEN
+      CONTINUE;
+    END IF;
+
     v_group_ids := array_append(v_group_ids, v_grp->>'id');
-    INSERT INTO public.vn_groups (id, name, sort_order)
-    VALUES (v_grp->>'id', v_grp->>'name', v_g_idx)
-    ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, sort_order = EXCLUDED.sort_order;
+    INSERT INTO public.vn_groups (id, teacher_id, name, sort_order)
+    VALUES (v_grp->>'id', v_teacher.id, v_grp->>'name', v_g_idx)
+    ON CONFLICT (id) DO UPDATE SET
+      name = EXCLUDED.name,
+      sort_order = EXCLUDED.sort_order
+    WHERE public.vn_groups.teacher_id = v_teacher.id;
 
     v_s_idx := 0;
     FOR v_st IN SELECT * FROM jsonb_array_elements(COALESCE(v_grp->'students', '[]'::jsonb))
@@ -463,11 +557,16 @@ BEGIN
     v_g_idx := v_g_idx + 1;
   END LOOP;
 
-  -- Remove deleted students & groups
-  DELETE FROM public.vn_students WHERE NOT (id = ANY(v_student_ids));
-  DELETE FROM public.vn_groups WHERE NOT (id = ANY(v_group_ids));
+  -- Remove deleted students & groups ONLY belonging to this teacher
+  DELETE FROM public.vn_students
+  WHERE group_id IN (SELECT id FROM public.vn_groups WHERE teacher_id = v_teacher.id)
+    AND NOT (id = ANY(v_student_ids));
 
-  -- Upsert homework records
+  DELETE FROM public.vn_groups
+  WHERE teacher_id = v_teacher.id
+    AND NOT (id = ANY(v_group_ids));
+
+  -- Upsert homework records ONLY for this teacher's groups & students
   FOR v_rec IN SELECT * FROM jsonb_array_elements(COALESCE(p_records, '[]'::jsonb))
   LOOP
     IF (v_rec->>'student_id') = ANY(v_student_ids) AND (v_rec->>'group_id') = ANY(v_group_ids) THEN
@@ -488,7 +587,7 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- Upsert coin transaction logs & remove deleted logs
+  -- Upsert coin transaction logs & remove deleted logs ONLY for this teacher
   FOR v_log IN SELECT * FROM jsonb_array_elements(COALESCE(p_coin_logs, '[]'::jsonb))
   LOOP
     IF (v_log->>'student_id') = ANY(v_student_ids)
@@ -514,38 +613,251 @@ BEGIN
     END IF;
   END LOOP;
 
-  DELETE FROM public.vn_coin_logs WHERE NOT (id = ANY(v_log_ids));
+  DELETE FROM public.vn_coin_logs
+  WHERE group_id IN (SELECT id FROM public.vn_groups WHERE teacher_id = v_teacher.id)
+    AND NOT (id = ANY(v_log_ids));
 
   RETURN jsonb_build_object('ok', true);
 END;
 $$;
 
 -- ============================================================================
--- Secure RPC 4: Change Teacher PIN
+-- Secure RPC 4: Change Teacher Password / PIN
 -- ============================================================================
-CREATE OR REPLACE FUNCTION public.vn_change_pin(p_old_pin TEXT, p_new_pin TEXT)
+DROP FUNCTION IF EXISTS public.vn_change_pin(TEXT, TEXT);
+
+CREATE OR REPLACE FUNCTION public.vn_change_pin(
+  p_old_pin TEXT,
+  p_new_pin TEXT,
+  p_login TEXT DEFAULT 'admin'
+)
 RETURNS JSONB
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_pin TEXT;
+  v_teacher RECORD;
+  v_login_clean TEXT;
 BEGIN
-  SELECT value INTO v_pin FROM public.vn_settings WHERE key = 'teacher_pin';
-  IF v_pin IS NULL OR trim(p_old_pin) <> v_pin THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Eski PIN noto''g''ri');
+  v_login_clean := lower(trim(COALESCE(NULLIF(p_login, ''), 'admin')));
+
+  SELECT id INTO v_teacher
+  FROM public.vn_teachers
+  WHERE lower(login) = v_login_clean AND password = trim(COALESCE(p_old_pin, ''))
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Eski parol noto''g''ri');
   END IF;
-  IF length(trim(p_new_pin)) < 4 THEN
-    RETURN jsonb_build_object('ok', false, 'error', 'Yangi PIN kamida 4 belgi bo''lsin');
+
+  IF length(trim(COALESCE(p_new_pin, ''))) < 4 THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Yangi parol kamida 4 belgi bo''lsin');
   END IF;
-  UPDATE public.vn_settings SET value = trim(p_new_pin), updated_at = now() WHERE key = 'teacher_pin';
+
+  UPDATE public.vn_teachers
+  SET password = trim(p_new_pin)
+  WHERE id = v_teacher.id;
+
+  IF v_teacher.id = 'admin_main' THEN
+    UPDATE public.vn_settings
+    SET value = trim(p_new_pin), updated_at = now()
+    WHERE key = 'teacher_pin';
+  END IF;
+
   RETURN jsonb_build_object('ok', true);
 END;
 $$;
 
--- Allow anonymous Mini App clients to call ONLY these 4 safe RPCs
+-- ============================================================================
+-- Secure RPC 5: Admin — List All Teachers (with group & student counts)
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.vn_admin_list_teachers(
+  p_admin_login TEXT,
+  p_admin_password TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_admin RECORD;
+  v_teachers JSONB;
+BEGIN
+  SELECT id INTO v_admin
+  FROM public.vn_teachers
+  WHERE lower(login) = lower(trim(COALESCE(p_admin_login, '')))
+    AND password = trim(COALESCE(p_admin_password, ''))
+    AND role = 'admin'
+    AND is_active = true
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Admin huquqi talab qilinadi');
+  END IF;
+
+  SELECT COALESCE(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', t.id,
+        'name', t.name,
+        'login', t.login,
+        'password', t.password,
+        'role', t.role,
+        'is_active', t.is_active,
+        'created_at', t.created_at,
+        'group_count', (SELECT COUNT(*)::integer FROM public.vn_groups g WHERE g.teacher_id = t.id),
+        'student_count', (
+          SELECT COUNT(*)::integer
+          FROM public.vn_students s
+          JOIN public.vn_groups g ON g.id = s.group_id
+          WHERE g.teacher_id = t.id
+        )
+      ) ORDER BY (CASE WHEN t.role = 'admin' THEN 0 ELSE 1 END), t.created_at ASC
+    ),
+    '[]'::jsonb
+  )
+  INTO v_teachers
+  FROM public.vn_teachers t;
+
+  RETURN jsonb_build_object('ok', true, 'teachers', v_teachers);
+END;
+$$;
+
+-- ============================================================================
+-- Secure RPC 6: Admin — Create or Update Teacher Account
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.vn_admin_upsert_teacher(
+  p_admin_login TEXT,
+  p_admin_password TEXT,
+  p_id TEXT,
+  p_name TEXT,
+  p_login TEXT,
+  p_password TEXT,
+  p_is_active BOOLEAN DEFAULT true
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_admin RECORD;
+  v_clean_id TEXT;
+  v_clean_name TEXT;
+  v_clean_login TEXT;
+  v_clean_pass TEXT;
+  v_existing_role TEXT;
+BEGIN
+  SELECT id INTO v_admin
+  FROM public.vn_teachers
+  WHERE lower(login) = lower(trim(COALESCE(p_admin_login, '')))
+    AND password = trim(COALESCE(p_admin_password, ''))
+    AND role = 'admin'
+    AND is_active = true
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Admin huquqi talab qilinadi');
+  END IF;
+
+  v_clean_id := COALESCE(NULLIF(trim(p_id), ''), 'tch_' || substr(md5(random()::text || clock_timestamp()::text), 1, 10));
+  v_clean_name := trim(COALESCE(p_name, ''));
+  v_clean_login := lower(trim(COALESCE(p_login, '')));
+  v_clean_pass := trim(COALESCE(p_password, ''));
+
+  IF length(v_clean_name) < 2 THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Ustoz ismini kiriting');
+  END IF;
+  IF length(v_clean_login) < 3 THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Login kamida 3 ta belgi bo''lsin');
+  END IF;
+  IF length(v_clean_pass) < 4 THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Parol kamida 4 ta belgi bo''lsin');
+  END IF;
+
+  -- Check unique login
+  IF EXISTS (
+    SELECT 1 FROM public.vn_teachers
+    WHERE lower(login) = v_clean_login AND id <> v_clean_id
+  ) THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Bu login band. Boshqa login tanlang');
+  END IF;
+
+  SELECT role INTO v_existing_role FROM public.vn_teachers WHERE id = v_clean_id;
+
+  INSERT INTO public.vn_teachers (id, name, login, password, role, is_active)
+  VALUES (
+    v_clean_id,
+    v_clean_name,
+    v_clean_login,
+    v_clean_pass,
+    COALESCE(v_existing_role, 'teacher'),
+    CASE WHEN v_clean_id = 'admin_main' THEN true ELSE COALESCE(p_is_active, true) END
+  )
+  ON CONFLICT (id) DO UPDATE SET
+    name = EXCLUDED.name,
+    login = EXCLUDED.login,
+    password = EXCLUDED.password,
+    is_active = CASE WHEN public.vn_teachers.id = 'admin_main' THEN true ELSE EXCLUDED.is_active END;
+
+  RETURN jsonb_build_object(
+    'ok', true,
+    'teacher', jsonb_build_object(
+      'id', v_clean_id,
+      'name', v_clean_name,
+      'login', v_clean_login,
+      'password', v_clean_pass,
+      'role', COALESCE(v_existing_role, 'teacher'),
+      'is_active', CASE WHEN v_clean_id = 'admin_main' THEN true ELSE COALESCE(p_is_active, true) END
+    )
+  );
+END;
+$$;
+
+-- ============================================================================
+-- Secure RPC 7: Admin — Delete Teacher Account
+-- ============================================================================
+CREATE OR REPLACE FUNCTION public.vn_admin_delete_teacher(
+  p_admin_login TEXT,
+  p_admin_password TEXT,
+  p_teacher_id TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_admin RECORD;
+BEGIN
+  SELECT id INTO v_admin
+  FROM public.vn_teachers
+  WHERE lower(login) = lower(trim(COALESCE(p_admin_login, '')))
+    AND password = trim(COALESCE(p_admin_password, ''))
+    AND role = 'admin'
+    AND is_active = true
+  LIMIT 1;
+
+  IF NOT FOUND THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Admin huquqi talab qilinadi');
+  END IF;
+
+  IF p_teacher_id = 'admin_main' OR p_teacher_id = v_admin.id THEN
+    RETURN jsonb_build_object('ok', false, 'error', 'Asosiy admin akkountini o''chirib bo''lmaydi');
+  END IF;
+
+  DELETE FROM public.vn_teachers WHERE id = p_teacher_id;
+  RETURN jsonb_build_object('ok', true);
+END;
+$$;
+
+-- Allow anonymous Mini App clients to call ONLY these safe RPCs
 GRANT EXECUTE ON FUNCTION public.vn_get_parent_portal(TEXT) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.vn_teacher_load(TEXT) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.vn_teacher_sync(TEXT, JSONB, JSONB, JSONB) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.vn_change_pin(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.vn_teacher_load(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.vn_teacher_sync(TEXT, JSONB, JSONB, JSONB, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.vn_change_pin(TEXT, TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.vn_admin_list_teachers(TEXT, TEXT) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.vn_admin_upsert_teacher(TEXT, TEXT, TEXT, TEXT, TEXT, TEXT, BOOLEAN) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.vn_admin_delete_teacher(TEXT, TEXT, TEXT) TO anon, authenticated;

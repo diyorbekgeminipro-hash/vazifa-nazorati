@@ -211,9 +211,34 @@ export function saveState(nextState) {
 export function loadAuthSession() {
   try {
     const raw = window.localStorage.getItem(AUTH_KEY);
-    return raw ? JSON.parse(raw) : { mode: null, teacherPin: "", parentCode: "" };
+    if (!raw) {
+      return {
+        mode: null,
+        teacherLogin: "admin",
+        teacherPin: "",
+        teacherName: "",
+        teacherRole: "teacher",
+        parentCode: "",
+      };
+    }
+    const parsed = JSON.parse(raw);
+    return {
+      mode: parsed.mode || null,
+      teacherLogin: parsed.teacherLogin || "admin",
+      teacherPin: parsed.teacherPin || "",
+      teacherName: parsed.teacherName || "",
+      teacherRole: parsed.teacherRole || (parsed.teacherLogin ? "teacher" : "admin"),
+      parentCode: parsed.parentCode || "",
+    };
   } catch {
-    return { mode: null, teacherPin: "", parentCode: "" };
+    return {
+      mode: null,
+      teacherLogin: "admin",
+      teacherPin: "",
+      teacherName: "",
+      teacherRole: "teacher",
+      parentCode: "",
+    };
   }
 }
 
@@ -254,10 +279,13 @@ async function callSupabaseRpc(fnName, body) {
   return res.json();
 }
 
-export async function cloudTeacherLoad(pin) {
-  const res = await callSupabaseRpc("vn_teacher_load", { p_pin: pin });
+export async function cloudTeacherLoad(login, pin) {
+  const res = await callSupabaseRpc("vn_teacher_load", {
+    p_login: String(login || "admin").trim().toLowerCase(),
+    p_pin: String(pin || "").trim(),
+  });
   if (!res || !res.ok) {
-    throw new Error((res && res.error) || "PIN noto'g'ri");
+    throw new Error((res && res.error) || "Login yoki parol noto'g'ri");
   }
 
   // Convert flat records array back into { "groupId__date": { studentId: { status, note } } }
@@ -282,13 +310,19 @@ export async function cloudTeacherLoad(pin) {
   }));
 
   return {
+    teacher: res.teacher || {
+      id: "admin_main",
+      name: "Asosiy Ustoz (Admin)",
+      login: String(login || "admin").trim().toLowerCase(),
+      role: "admin",
+    },
     groups: ensureStudentDefaults(res.groups || []),
     records: recordsMap,
     coinLogs,
   };
 }
 
-export async function cloudTeacherSync(pin, state) {
+export async function cloudTeacherSync(login, pin, state) {
   const flatRecords = [];
   Object.entries(state.records || {}).forEach(([key, dayObj]) => {
     const [group_id, record_date] = key.split("__");
@@ -305,7 +339,7 @@ export async function cloudTeacherSync(pin, state) {
     });
   });
 
-  const coinLogsPayload = (state.coinLogs || []).slice(0, 500).map((l) => ({
+  const coinLogsPayload = (state.coinLogs || []).slice(0, 1000).map((l) => ({
     id: l.id,
     group_id: l.group_id,
     student_id: l.student_id,
@@ -316,7 +350,8 @@ export async function cloudTeacherSync(pin, state) {
   }));
 
   const res = await callSupabaseRpc("vn_teacher_sync", {
-    p_pin: pin,
+    p_login: String(login || "admin").trim().toLowerCase(),
+    p_pin: String(pin || "").trim(),
     p_groups: state.groups || [],
     p_records: flatRecords,
     p_coin_logs: coinLogsPayload,
@@ -338,15 +373,69 @@ export async function cloudGetParentPortal(code) {
   return res;
 }
 
-export async function cloudChangeTeacherPin(oldPin, newPin) {
+export async function cloudChangeTeacherPin(login, oldPin, newPin) {
   const res = await callSupabaseRpc("vn_change_pin", {
-    p_old_pin: oldPin,
-    p_new_pin: newPin,
+    p_login: String(login || "admin").trim().toLowerCase(),
+    p_old_pin: String(oldPin || "").trim(),
+    p_new_pin: String(newPin || "").trim(),
   });
   if (!res || !res.ok) {
-    throw new Error((res && res.error) || "PIN o'zgartirishda xato");
+    throw new Error((res && res.error) || "Parolni o'zgartirishda xato");
   }
   return res;
+}
+
+// Admin-only teacher management RPCs
+export async function cloudAdminListTeachers(adminLogin, adminPassword) {
+  const res = await callSupabaseRpc("vn_admin_list_teachers", {
+    p_admin_login: String(adminLogin || "admin").trim().toLowerCase(),
+    p_admin_password: String(adminPassword || "").trim(),
+  });
+  if (!res || !res.ok) {
+    throw new Error((res && res.error) || "Ustozlar ro'yxatini olishda xato");
+  }
+  return res.teachers || [];
+}
+
+export async function cloudAdminUpsertTeacher(adminLogin, adminPassword, payload) {
+  const res = await callSupabaseRpc("vn_admin_upsert_teacher", {
+    p_admin_login: String(adminLogin || "admin").trim().toLowerCase(),
+    p_admin_password: String(adminPassword || "").trim(),
+    p_id: payload.id || "",
+    p_name: String(payload.name || "").trim(),
+    p_login: String(payload.login || "").trim().toLowerCase(),
+    p_password: String(payload.password || "").trim(),
+    p_is_active: payload.is_active !== false,
+  });
+  if (!res || !res.ok) {
+    throw new Error((res && res.error) || "Ustozni saqlashda xato");
+  }
+  return res.teacher;
+}
+
+export async function cloudAdminDeleteTeacher(adminLogin, adminPassword, teacherId) {
+  const res = await callSupabaseRpc("vn_admin_delete_teacher", {
+    p_admin_login: String(adminLogin || "admin").trim().toLowerCase(),
+    p_admin_password: String(adminPassword || "").trim(),
+    p_teacher_id: teacherId,
+  });
+  if (!res || !res.ok) {
+    throw new Error((res && res.error) || "Ustozni o'chirishda xato");
+  }
+  return res;
+}
+
+export function buildTeacherInviteText(teacher) {
+  return (
+    `Assalomu alaykum, ${teacher.name}! 👋\n` +
+    `📚 "Vazifa Nazorati" ilovasida sizga shaxsiy o'qituvchi kabineti ochildi.\n\n` +
+    `👤 Login: ${teacher.login}\n` +
+    `🔐 Parol: ${teacher.password}\n\n` +
+    `Kirish uchun:\n` +
+    `1️⃣ @${BOT_USERNAME} botiga kiring va "Vazifa Nazorati" tugmasini bosing\n` +
+    `2️⃣ "O'qituvchi" bo'limiga o'tib login va parolni kiriting\n\n` +
+    `Yoki to'g'ridan-to'g'ri havola:\n${MINIAPP_PUBLIC_URL}`
+  );
 }
 
 export function buildParentShareText(student, groupName) {

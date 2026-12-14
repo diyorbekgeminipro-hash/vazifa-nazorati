@@ -10,6 +10,10 @@ import {
   STATUS_AUTO_COINS,
   STATUS_CONFIG,
   buildParentShareText,
+  buildTeacherInviteText,
+  cloudAdminDeleteTeacher,
+  cloudAdminListTeachers,
+  cloudAdminUpsertTeacher,
   cloudChangeTeacherPin,
   cloudGetParentPortal,
   cloudTeacherLoad,
@@ -24,7 +28,7 @@ import {
   saveAuthSession,
   saveState,
   shiftDateIso,
-} from "./storage.js?v=5";
+} from "./storage.js?v=6";
 
 const html = htm.bind(React.createElement);
 
@@ -160,7 +164,14 @@ function App() {
     if (initialSession.mode === "parent" && initialSession.parentCode) return "parent";
     return "welcome";
   });
+  const [teacherLogin, setTeacherLogin] = useState(
+    () => initialSession.teacherLogin || "admin"
+  );
   const [teacherPin, setTeacherPin] = useState(() => initialSession.teacherPin || "");
+  const [teacherName, setTeacherName] = useState(() => initialSession.teacherName || "");
+  const [teacherRole, setTeacherRole] = useState(
+    () => initialSession.teacherRole || "teacher"
+  );
   const [parentCode, setParentCode] = useState(
     () => initialDeepCode || initialSession.parentCode || ""
   );
@@ -168,9 +179,24 @@ function App() {
   // Welcome form inputs
   const [welcomeTab, setWelcomeTab] = useState("parent"); // 'parent' | 'teacher'
   const [codeInput, setCodeInput] = useState(initialDeepCode || "");
+  const [loginInput, setLoginInput] = useState("");
   const [pinInput, setPinInput] = useState("");
   const [authError, setAuthError] = useState("");
   const [authLoading, setAuthLoading] = useState(false);
+
+  // Admin Teachers Modal state
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [adminTeachers, setAdminTeachers] = useState([]);
+  const [adminLoading, setAdminLoading] = useState(false);
+  const [adminError, setAdminError] = useState("");
+  const [adminSaving, setAdminSaving] = useState(false);
+  const [adminForm, setAdminForm] = useState({
+    id: "",
+    name: "",
+    login: "",
+    password: "",
+    is_active: true,
+  });
 
   // Parent Portal state
   const [parentData, setParentData] = useState(null);
@@ -235,24 +261,33 @@ function App() {
     (async () => {
       setCloudStatus("syncing");
       try {
-        const cloud = await cloudTeacherLoad(teacherPin);
+        const cloud = await cloudTeacherLoad(teacherLogin, teacherPin);
         if (cancelled) return;
-        if (cloud.groups && cloud.groups.length > 0) {
-          skipNextSyncRef.current = true;
-          setData((prev) => ({
-            groups: cloud.groups,
-            records: cloud.records,
-            coinLogs: cloud.coinLogs || [],
-            selectedGroupId:
-              cloud.groups.find((g) => g.id === prev.selectedGroupId)?.id ||
-              cloud.groups[0].id,
-          }));
-          setCloudStatus("synced");
-        } else {
-          // First time: seed cloud with local data
-          await cloudTeacherSync(teacherPin, data);
-          if (!cancelled) setCloudStatus("synced");
-        }
+        const tInfo = cloud.teacher || {};
+        const nextLogin = tInfo.login || teacherLogin || "admin";
+        const nextName = tInfo.name || "";
+        const nextRole = tInfo.role || "teacher";
+        setTeacherLogin(nextLogin);
+        setTeacherName(nextName);
+        setTeacherRole(nextRole);
+        saveAuthSession({
+          mode: "teacher",
+          teacherLogin: nextLogin,
+          teacherPin,
+          teacherName: nextName,
+          teacherRole: nextRole,
+          parentCode: "",
+        });
+        skipNextSyncRef.current = true;
+        setData((prev) => ({
+          groups: cloud.groups || [],
+          records: cloud.records || {},
+          coinLogs: cloud.coinLogs || [],
+          selectedGroupId:
+            (cloud.groups || []).find((g) => g.id === prev.selectedGroupId)?.id ||
+            (cloud.groups && cloud.groups[0] ? cloud.groups[0].id : null),
+        }));
+        setCloudStatus("synced");
       } catch (err) {
         if (!cancelled) {
           console.warn("Cloud load warning:", err.message);
@@ -263,7 +298,7 @@ function App() {
     return () => {
       cancelled = true;
     };
-  }, [appMode, teacherPin]);
+  }, [appMode, teacherLogin, teacherPin]);
 
   // Persist locally + debounced cloud sync in teacher mode
   useEffect(() => {
@@ -277,7 +312,7 @@ function App() {
     clearTimeout(syncTimerRef.current);
     syncTimerRef.current = setTimeout(async () => {
       try {
-        await cloudTeacherSync(teacherPin, data);
+        await cloudTeacherSync(teacherLogin, teacherPin, data);
         setCloudStatus("synced");
       } catch (err) {
         console.warn("Cloud sync failed:", err.message);
@@ -285,7 +320,7 @@ function App() {
       }
     }, 650);
     return () => clearTimeout(syncTimerRef.current);
-  }, [data, appMode, teacherPin]);
+  }, [data, appMode, teacherLogin, teacherPin]);
 
   // Load Parent Portal when in parent mode
   async function fetchParentPortal(codeToLoad) {
@@ -327,11 +362,96 @@ function App() {
 
   function handleLogout() {
     triggerHaptic("light");
-    saveAuthSession({ mode: null, teacherPin: "", parentCode: "" });
+    saveAuthSession({
+      mode: null,
+      teacherLogin: "",
+      teacherPin: "",
+      teacherName: "",
+      teacherRole: "teacher",
+      parentCode: "",
+    });
+    skipNextSyncRef.current = true;
+    setData({ groups: [], records: {}, coinLogs: [], selectedGroupId: null });
+    setTeacherLogin("admin");
     setTeacherPin("");
+    setTeacherName("");
+    setTeacherRole("teacher");
     setParentCode("");
     setParentData(null);
+    setAdminModalOpen(false);
+    setAdminTeachers([]);
     setAppMode("welcome");
+  }
+
+  async function openAdminTeachersModal() {
+    triggerHaptic("light");
+    setAdminModalOpen(true);
+    setAdminError("");
+    setAdminForm({ id: "", name: "", login: "", password: "", is_active: true });
+    setAdminLoading(true);
+    try {
+      const list = await cloudAdminListTeachers(teacherLogin, teacherPin);
+      setAdminTeachers(list);
+    } catch (err) {
+      setAdminError(err.message || "Ustozlar ro'yxatini yuklab bo'lmadi");
+    } finally {
+      setAdminLoading(false);
+    }
+  }
+
+  async function handleAdminSaveTeacher(e) {
+    e.preventDefault();
+    setAdminError("");
+    if (adminForm.name.trim().length < 2) {
+      setAdminError("Ustoz ismini kiriting");
+      return;
+    }
+    if (adminForm.login.trim().length < 3) {
+      setAdminError("Login kamida 3 ta belgi bo'lsin");
+      return;
+    }
+    if (adminForm.password.trim().length < 4) {
+      setAdminError("Parol kamida 4 ta belgi bo'lsin");
+      return;
+    }
+    triggerHaptic("light");
+    setAdminSaving(true);
+    try {
+      const saved = await cloudAdminUpsertTeacher(teacherLogin, teacherPin, adminForm);
+      const list = await cloudAdminListTeachers(teacherLogin, teacherPin);
+      setAdminTeachers(list);
+      setAdminForm({ id: "", name: "", login: "", password: "", is_active: true });
+      showToast(
+        adminForm.id
+          ? `✅ ${saved.name} yangilandi`
+          : `✅ ${saved.name} qo'shildi (login: ${saved.login})`
+      );
+    } catch (err) {
+      setAdminError(err.message || "Saqlashda xato");
+    } finally {
+      setAdminSaving(false);
+    }
+  }
+
+  async function handleAdminDeleteTeacher(t) {
+    if (!window.confirm(`"${t.name}" (${t.login}) va uning barcha guruhlari o'chirilsinmi?`)) {
+      return;
+    }
+    triggerHaptic("medium");
+    setAdminError("");
+    try {
+      await cloudAdminDeleteTeacher(teacherLogin, teacherPin, t.id);
+      setAdminTeachers((prev) => prev.filter((item) => item.id !== t.id));
+      showToast(`🗑️ ${t.name} o'chirildi`);
+    } catch (err) {
+      setAdminError(err.message || "O'chirishda xato");
+    }
+  }
+
+  async function handleCopyTeacherInvite(t) {
+    triggerHaptic("light");
+    await copyTextSafe(buildTeacherInviteText(t));
+    showToast(`📤 ${t.name} uchun login-parol nusxalandi`);
   }
 
   async function handleChangePinSubmit(e) {
@@ -339,22 +459,29 @@ function App() {
     const oldP = (oldPinField || teacherPin).trim();
     const newP = newPinField.trim();
     if (newP.length < 4) {
-      setPinModalError("Yangi PIN kamida 4 ta belgidan iborat bo'lsin");
+      setPinModalError("Yangi parol kamida 4 ta belgidan iborat bo'lsin");
       return;
     }
     triggerHaptic("light");
     setPinModalLoading(true);
     setPinModalError("");
     try {
-      await cloudChangeTeacherPin(oldP, newP);
+      await cloudChangeTeacherPin(teacherLogin, oldP, newP);
       setTeacherPin(newP);
-      saveAuthSession({ mode: "teacher", teacherPin: newP, parentCode: "" });
+      saveAuthSession({
+        mode: "teacher",
+        teacherLogin,
+        teacherPin: newP,
+        teacherName,
+        teacherRole,
+        parentCode: "",
+      });
       setPinModalOpen(false);
       setOldPinField("");
       setNewPinField("");
-      showToast("O'qituvchi PIN kodi yangilandi 🔐");
+      showToast("Parol yangilandi 🔐");
     } catch (err) {
-      setPinModalError(err.message || "PIN o'zgartirishda xato");
+      setPinModalError(err.message || "Parolni o'zgartirishda xato");
     } finally {
       setPinModalLoading(false);
     }
@@ -385,42 +512,49 @@ function App() {
 
   async function handleTeacherLoginSubmit(e) {
     e.preventDefault();
+    const login = (loginInput || "admin").trim().toLowerCase();
     const pin = pinInput.trim();
+    if (!login) {
+      setAuthError("Loginingizni kiriting");
+      return;
+    }
     if (!pin) {
-      setAuthError("O'qituvchi PIN kodini kiriting");
+      setAuthError("Parolni kiriting");
       return;
     }
     triggerHaptic("light");
     setAuthLoading(true);
     setAuthError("");
     try {
-      const cloud = await cloudTeacherLoad(pin);
-      if (cloud.groups && cloud.groups.length > 0) {
-        skipNextSyncRef.current = true;
-        setData({
-          groups: cloud.groups,
-          records: cloud.records,
-          coinLogs: cloud.coinLogs || [],
-          selectedGroupId: cloud.groups[0].id,
-        });
-      } else {
-        await cloudTeacherSync(pin, data);
-      }
+      const cloud = await cloudTeacherLoad(login, pin);
+      const tInfo = cloud.teacher || {
+        login,
+        name: login === "admin" ? "Asosiy Ustoz (Admin)" : login,
+        role: login === "admin" ? "admin" : "teacher",
+      };
+      skipNextSyncRef.current = true;
+      setData({
+        groups: cloud.groups || [],
+        records: cloud.records || {},
+        coinLogs: cloud.coinLogs || [],
+        selectedGroupId: cloud.groups && cloud.groups[0] ? cloud.groups[0].id : null,
+      });
+      setTeacherLogin(tInfo.login);
       setTeacherPin(pin);
-      saveAuthSession({ mode: "teacher", teacherPin: pin, parentCode: "" });
+      setTeacherName(tInfo.name || "");
+      setTeacherRole(tInfo.role || "teacher");
+      saveAuthSession({
+        mode: "teacher",
+        teacherLogin: tInfo.login,
+        teacherPin: pin,
+        teacherName: tInfo.name || "",
+        teacherRole: tInfo.role || "teacher",
+        parentCode: "",
+      });
       setCloudStatus("synced");
       setAppMode("teacher");
     } catch (err) {
-      // Allow local offline fallback if Supabase SQL hasn't been executed yet and user enters default PIN 2026
-      if (String(err.message).includes("404") && pin === "2026") {
-        setTeacherPin(pin);
-        saveAuthSession({ mode: "teacher", teacherPin: pin, parentCode: "" });
-        setCloudStatus("offline");
-        setAppMode("teacher");
-        showToast("Lokal rejimda ochildi (Supabase SQL hali ishlatilmagan)");
-      } else {
-        setAuthError(err.message || "PIN kod noto'g'ri");
-      }
+      setAuthError(err.message || "Login yoki parol noto'g'ri");
     } finally {
       setAuthLoading(false);
     }
@@ -1151,16 +1285,29 @@ function App() {
               : html`
                   <form onSubmit=${handleTeacherLoginSubmit} class="space-y-3">
                     <div>
-                      <label class="block text-xs font-bold tg-hint mb-1.5">
-                        O'qituvchi PIN kodi
+                      <label class="block text-xs font-bold tg-hint mb-1">
+                        O'qituvchi logini
+                      </label>
+                      <input
+                        type="text"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        value=${loginInput}
+                        onInput=${(e) => setLoginInput(e.target.value)}
+                        placeholder="Masalan: admin"
+                        class="w-full tg-secondary tg-text font-bold text-sm py-3 px-4 rounded-xl outline-none focus:ring-2 focus:ring-blue-500/40"
+                      />
+                    </div>
+                    <div>
+                      <label class="block text-xs font-bold tg-hint mb-1">
+                        Parol / PIN kod
                       </label>
                       <input
                         type="password"
-                        inputMode="numeric"
                         value=${pinInput}
                         onInput=${(e) => setPinInput(e.target.value)}
                         placeholder="••••"
-                        class="w-full tg-secondary tg-text text-center tracking-widest font-extrabold text-lg py-3 px-4 rounded-xl outline-none focus:ring-2 focus:ring-blue-500/40"
+                        class="w-full tg-secondary tg-text font-extrabold text-base py-3 px-4 rounded-xl outline-none focus:ring-2 focus:ring-blue-500/40"
                       />
                     </div>
                     ${authError &&
@@ -1173,7 +1320,7 @@ function App() {
                       ${authLoading ? "Kirilmoqda..." : "O'qituvchi sifatida kirish"}
                     </button>
                     <p class="text-[11px] tg-hint text-center m-0">
-                      Faqat o'qituvchi uchun maxsus PIN kod
+                      Login va parolni admindan oling
                     </p>
                   </form>
                 `}
@@ -2830,10 +2977,23 @@ function App() {
           </div>
           <div>
             <h1 class="text-[16px] font-extrabold leading-tight m-0">Vazifa Nazorati</h1>
-            <div class="text-[11px] tg-hint">${syncLabel}</div>
+            <div class="text-[11px] tg-hint truncate max-w-[165px]">
+              ${teacherName ? `${teacherName} · ${syncLabel}` : syncLabel}
+            </div>
           </div>
         </div>
         <div class="flex items-center gap-1.5">
+          ${teacherRole === "admin" &&
+          html`
+            <button
+              type="button"
+              onClick=${openAdminTeachersModal}
+              class="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 flex items-center justify-center text-sm active:scale-95 transition-transform"
+              title="Ustozlarni boshqarish (Admin)"
+            >
+              👥
+            </button>
+          `}
           <button
             type="button"
             onClick=${() => {
@@ -3296,6 +3456,179 @@ function App() {
           </div>
         `;
       })()}
+
+      ${adminModalOpen &&
+      html`
+        <div
+          class="fixed inset-0 z-50 bg-black/50 flex items-end justify-center"
+          onClick=${(e) => e.target === e.currentTarget && setAdminModalOpen(false)}
+        >
+          <div class="w-full max-w-[480px] max-h-[88vh] flex flex-col tg-card rounded-t-3xl p-5 space-y-3.5 animate-fade-up">
+            <div class="flex items-center justify-between">
+              <div>
+                <h3 class="text-base font-extrabold m-0">👥 Ustozlarni boshqarish</h3>
+                <div class="text-[11px] tg-hint">Admin panel · Har bir ustoz alohida kabinetda ishlaydi</div>
+              </div>
+              <button
+                type="button"
+                onClick=${() => setAdminModalOpen(false)}
+                class="w-8 h-8 rounded-xl tg-secondary tg-hint font-bold flex items-center justify-center"
+              >
+                ✕
+              </button>
+            </div>
+
+            <!-- Add / Edit Teacher Form -->
+            <form onSubmit=${handleAdminSaveTeacher} class="rounded-2xl tg-secondary p-3.5 space-y-2.5">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-extrabold">
+                  ${adminForm.id ? "✏️ Ustozni tahrirlash" : "➕ Yangi ustoz qo'shish"}
+                </span>
+                ${adminForm.id &&
+                html`
+                  <button
+                    type="button"
+                    onClick=${() =>
+                      setAdminForm({ id: "", name: "", login: "", password: "", is_active: true })
+                    }
+                    class="text-[11px] text-blue-600 dark:text-blue-400 font-bold"
+                  >
+                    Bekor qilish
+                  </button>
+                `}
+              </div>
+
+              <input
+                type="text"
+                value=${adminForm.name}
+                onInput=${(e) => setAdminForm((f) => ({ ...f, name: e.target.value }))}
+                placeholder="Ustoz ismi (masalan: Malika ustoz)"
+                class="w-full tg-card tg-text px-3 py-2 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500/40"
+              />
+
+              <div class="grid grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  value=${adminForm.login}
+                  onInput=${(e) => setAdminForm((f) => ({ ...f, login: e.target.value }))}
+                  placeholder="Login (masalan: malika)"
+                  class="w-full tg-card tg-text px-3 py-2 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+                <input
+                  type="text"
+                  value=${adminForm.password}
+                  onInput=${(e) => setAdminForm((f) => ({ ...f, password: e.target.value }))}
+                  placeholder="Parol (kamida 4 belgi)"
+                  class="w-full tg-card tg-text px-3 py-2 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+              </div>
+
+              ${adminForm.id &&
+              adminForm.id !== "admin_main" &&
+              html`
+                <label class="flex items-center justify-between text-xs font-semibold px-1 pt-0.5 cursor-pointer">
+                  <span>Akkount faol (kirishga ruxsat)</span>
+                  <input
+                    type="checkbox"
+                    checked=${adminForm.is_active}
+                    onChange=${(e) =>
+                      setAdminForm((f) => ({ ...f, is_active: e.target.checked }))
+                    }
+                    class="w-4 h-4 accent-blue-600"
+                  />
+                </label>
+              `}
+
+              ${adminError &&
+              html`<div class="text-xs text-rose-500 font-semibold">${adminError}</div>`}
+
+              <button
+                type="submit"
+                disabled=${adminSaving}
+                class="w-full py-2.5 rounded-xl bg-blue-600 text-white text-xs font-extrabold active:scale-[0.98] disabled:opacity-60"
+              >
+                ${adminSaving
+                  ? "Saqlanmoqda..."
+                  : adminForm.id
+                  ? "O'zgarishlarni saqlash"
+                  : "+ Ustoz qo'shish"}
+              </button>
+            </form>
+
+            <!-- Teachers List -->
+            <div class="flex-1 overflow-y-auto space-y-2 -mx-1 px-1">
+              ${adminLoading
+                ? html`<div class="py-8 text-center text-xs tg-hint">Yuklanmoqda...</div>`
+                : adminTeachers.length === 0
+                ? html`<div class="py-8 text-center text-xs tg-hint">Ustozlar topilmadi</div>`
+                : adminTeachers.map(
+                    (t) => html`
+                      <div key=${t.id} class="rounded-2xl tg-secondary p-3 space-y-2">
+                        <div class="flex items-start justify-between gap-2">
+                          <div class="min-w-0">
+                            <div class="flex items-center gap-1.5 flex-wrap">
+                              <span class="text-sm font-extrabold truncate">${t.name}</span>
+                              ${t.role === "admin"
+                                ? html`<span class="px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-700 dark:text-amber-300 text-[10px] font-extrabold">Admin</span>`
+                                : html`<span class="px-1.5 py-0.5 rounded-md bg-blue-500/15 text-blue-600 dark:text-blue-400 text-[10px] font-extrabold">Ustoz</span>`}
+                              ${!t.is_active &&
+                              html`<span class="px-1.5 py-0.5 rounded-md bg-rose-500/15 text-rose-600 dark:text-rose-400 text-[10px] font-extrabold">Bloklangan</span>`}
+                            </div>
+                            <div class="text-[11px] tg-hint mt-1 flex items-center flex-wrap gap-2">
+                              <span class="font-mono">👤 <b>${t.login}</b></span>
+                              <span class="font-mono">🔐 <b>${t.password}</b></span>
+                            </div>
+                            <div class="text-[11px] tg-hint mt-0.5">
+                              📚 ${t.group_count || 0} guruh · 👨‍🎓 ${t.student_count || 0} o'quvchi
+                            </div>
+                          </div>
+                        </div>
+
+                        <div class="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick=${() => handleCopyTeacherInvite(t)}
+                            class="flex-1 py-1.5 px-2.5 rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold active:scale-95"
+                          >
+                            📤 Login-parolni yuborish
+                          </button>
+                          <button
+                            type="button"
+                            onClick=${() =>
+                              setAdminForm({
+                                id: t.id,
+                                name: t.name,
+                                login: t.login,
+                                password: t.password,
+                                is_active: t.is_active !== false,
+                              })
+                            }
+                            class="px-2.5 py-1.5 rounded-xl tg-card text-xs font-bold active:scale-95"
+                            title="Tahrirlash"
+                          >
+                            ✏️
+                          </button>
+                          ${t.id !== "admin_main" &&
+                          html`
+                            <button
+                              type="button"
+                              onClick=${() => handleAdminDeleteTeacher(t)}
+                              class="px-2.5 py-1.5 rounded-xl bg-rose-500/12 text-rose-600 dark:text-rose-400 text-xs font-bold active:scale-95"
+                              title="O'chirish"
+                            >
+                              🗑️
+                            </button>
+                          `}
+                        </div>
+                      </div>
+                    `
+                  )}
+            </div>
+          </div>
+        </div>
+      `}
 
       ${toast &&
       html`
