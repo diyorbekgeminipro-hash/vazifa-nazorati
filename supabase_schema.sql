@@ -23,15 +23,20 @@ CREATE TABLE IF NOT EXISTS public.vn_groups (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 3. Students table (each student gets a unique 6-character parent_code)
+-- 3. Students table (each student gets a unique 6-character parent_code and starts with 100 coins)
 CREATE TABLE IF NOT EXISTS public.vn_students (
   id TEXT PRIMARY KEY,
   group_id TEXT NOT NULL REFERENCES public.vn_groups(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
   parent_code TEXT NOT NULL UNIQUE,
+  coins INTEGER NOT NULL DEFAULT 100 CHECK (coins >= 0),
   sort_order INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Safe migration for existing databases: add coins column with default 100
+ALTER TABLE public.vn_students
+  ADD COLUMN IF NOT EXISTS coins INTEGER NOT NULL DEFAULT 100 CHECK (coins >= 0);
 
 -- 4. Daily homework records table
 CREATE TABLE IF NOT EXISTS public.vn_records (
@@ -44,16 +49,30 @@ CREATE TABLE IF NOT EXISTS public.vn_records (
   PRIMARY KEY (student_id, record_date)
 );
 
+-- 5. Coin transaction logs table (+5, +10, +15, -5, -10, -15)
+CREATE TABLE IF NOT EXISTS public.vn_coin_logs (
+  id TEXT PRIMARY KEY,
+  group_id TEXT NOT NULL REFERENCES public.vn_groups(id) ON DELETE CASCADE,
+  student_id TEXT NOT NULL REFERENCES public.vn_students(id) ON DELETE CASCADE,
+  delta INTEGER NOT NULL CHECK (delta IN (-15, -10, -5, 5, 10, 15)),
+  reason TEXT NOT NULL DEFAULT '',
+  log_date DATE NOT NULL DEFAULT CURRENT_DATE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Indexes for fast parent & teacher queries
 CREATE INDEX IF NOT EXISTS idx_vn_students_group_id ON public.vn_students(group_id);
 CREATE INDEX IF NOT EXISTS idx_vn_students_parent_code ON public.vn_students(parent_code);
 CREATE INDEX IF NOT EXISTS idx_vn_records_group_date ON public.vn_records(group_id, record_date DESC);
+CREATE INDEX IF NOT EXISTS idx_vn_coin_logs_student_created ON public.vn_coin_logs(student_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_vn_coin_logs_group_date ON public.vn_coin_logs(group_id, log_date DESC);
 
 -- Enable Row Level Security (no direct public writes allowed)
 ALTER TABLE public.vn_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vn_groups ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vn_students ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.vn_records ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.vn_coin_logs ENABLE ROW LEVEL SECURITY;
 
 -- ============================================================================
 -- Secure RPC 1: Parent / Student Portal (read-only by 6-char parent_code)
@@ -67,6 +86,7 @@ AS $$
 DECLARE
   v_student RECORD;
   v_records JSONB;
+  v_coin_logs JSONB;
   v_done INTEGER := 0;
   v_partial INTEGER := 0;
   v_missed INTEGER := 0;
@@ -75,10 +95,11 @@ DECLARE
   v_pct INTEGER := 0;
   v_streak INTEGER := 0;
   v_rank INTEGER := 1;
+  v_coin_rank INTEGER := 1;
   v_group_size INTEGER := 1;
   v_rec RECORD;
 BEGIN
-  SELECT s.id, s.name, s.parent_code, s.group_id, g.name AS group_name
+  SELECT s.id, s.name, s.parent_code, s.coins, s.group_id, g.name AS group_name
   INTO v_student
   FROM public.vn_students s
   JOIN public.vn_groups g ON g.id = s.group_id
@@ -167,13 +188,48 @@ BEGIN
   FROM ranked
   WHERE id = v_student.id;
 
+  -- Group rank by coins
+  WITH coin_ranked AS (
+    SELECT
+      id,
+      ROW_NUMBER() OVER (ORDER BY coins DESC, name ASC, id ASC) AS c_rnk
+    FROM public.vn_students
+    WHERE group_id = v_student.group_id
+  )
+  SELECT c_rnk INTO v_coin_rank
+  FROM coin_ranked
+  WHERE id = v_student.id;
+
+  -- Recent coin logs (latest 50)
+  SELECT COALESCE(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', l.id,
+        'delta', l.delta,
+        'reason', l.reason,
+        'date', to_char(l.log_date, 'YYYY-MM-DD'),
+        'created_at', l.created_at
+      )
+    ),
+    '[]'::jsonb
+  )
+  INTO v_coin_logs
+  FROM (
+    SELECT id, delta, reason, log_date, created_at
+    FROM public.vn_coin_logs
+    WHERE student_id = v_student.id
+    ORDER BY created_at DESC, id DESC
+    LIMIT 50
+  ) l;
+
   RETURN jsonb_build_object(
     'ok', true,
     'student', jsonb_build_object(
       'id', v_student.id,
       'name', v_student.name,
       'group_name', v_student.group_name,
-      'parent_code', v_student.parent_code
+      'parent_code', v_student.parent_code,
+      'coins', COALESCE(v_student.coins, 100)
     ),
     'stats', jsonb_build_object(
       'done', v_done,
@@ -184,9 +240,12 @@ BEGIN
       'pct', v_pct,
       'streak', v_streak,
       'rank', COALESCE(v_rank, 1),
+      'coin_rank', COALESCE(v_coin_rank, 1),
+      'coins', COALESCE(v_student.coins, 100),
       'group_size', COALESCE(v_group_size, 1)
     ),
-    'records', v_records
+    'records', v_records,
+    'coin_logs', v_coin_logs
   );
 END;
 $$;
@@ -204,6 +263,7 @@ DECLARE
   v_pin TEXT;
   v_groups JSONB;
   v_records JSONB;
+  v_coin_logs JSONB;
 BEGIN
   SELECT value INTO v_pin FROM public.vn_settings WHERE key = 'teacher_pin';
   IF v_pin IS NULL OR trim(p_pin) <> v_pin THEN
@@ -221,7 +281,8 @@ BEGIN
               jsonb_build_object(
                 'id', s.id,
                 'name', s.name,
-                'parentCode', s.parent_code
+                'parentCode', s.parent_code,
+                'coins', COALESCE(s.coins, 100)
               ) ORDER BY s.sort_order ASC, s.created_at ASC
             )
             FROM public.vn_students s
@@ -251,10 +312,28 @@ BEGIN
   INTO v_records
   FROM public.vn_records r;
 
+  SELECT COALESCE(
+    jsonb_agg(
+      jsonb_build_object(
+        'id', l.id,
+        'group_id', l.group_id,
+        'student_id', l.student_id,
+        'delta', l.delta,
+        'reason', l.reason,
+        'log_date', to_char(l.log_date, 'YYYY-MM-DD'),
+        'created_at', l.created_at
+      ) ORDER BY l.created_at DESC, l.id DESC
+    ),
+    '[]'::jsonb
+  )
+  INTO v_coin_logs
+  FROM public.vn_coin_logs l;
+
   RETURN jsonb_build_object(
     'ok', true,
     'groups', v_groups,
-    'records', v_records
+    'records', v_records,
+    'coin_logs', v_coin_logs
   );
 END;
 $$;
@@ -262,10 +341,13 @@ $$;
 -- ============================================================================
 -- Secure RPC 3: Teacher Sync (requires valid teacher PIN)
 -- ============================================================================
+DROP FUNCTION IF EXISTS public.vn_teacher_sync(TEXT, JSONB, JSONB);
+
 CREATE OR REPLACE FUNCTION public.vn_teacher_sync(
   p_pin TEXT,
   p_groups JSONB,
-  p_records JSONB
+  p_records JSONB,
+  p_coin_logs JSONB DEFAULT '[]'::jsonb
 )
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -277,6 +359,7 @@ DECLARE
   v_grp JSONB;
   v_st JSONB;
   v_rec JSONB;
+  v_log JSONB;
   v_g_idx INTEGER := 0;
   v_s_idx INTEGER := 0;
   v_group_ids TEXT[] := '{}';
@@ -299,18 +382,20 @@ BEGIN
     FOR v_st IN SELECT * FROM jsonb_array_elements(COALESCE(v_grp->'students', '[]'::jsonb))
     LOOP
       v_student_ids := array_append(v_student_ids, v_st->>'id');
-      INSERT INTO public.vn_students (id, group_id, name, parent_code, sort_order)
+      INSERT INTO public.vn_students (id, group_id, name, parent_code, coins, sort_order)
       VALUES (
         v_st->>'id',
         v_grp->>'id',
         v_st->>'name',
         COALESCE(NULLIF(v_st->>'parentCode', ''), upper(substr(md5(v_st->>'id'), 1, 6))),
+        GREATEST(0, COALESCE((v_st->>'coins')::integer, 100)),
         v_s_idx
       )
       ON CONFLICT (id) DO UPDATE SET
         group_id = EXCLUDED.group_id,
         name = EXCLUDED.name,
         parent_code = EXCLUDED.parent_code,
+        coins = EXCLUDED.coins,
         sort_order = EXCLUDED.sort_order;
       v_s_idx := v_s_idx + 1;
     END LOOP;
@@ -340,6 +425,26 @@ BEGIN
         status = EXCLUDED.status,
         note = EXCLUDED.note,
         updated_at = now();
+    END IF;
+  END LOOP;
+
+  -- Upsert coin transaction logs
+  FOR v_log IN SELECT * FROM jsonb_array_elements(COALESCE(p_coin_logs, '[]'::jsonb))
+  LOOP
+    IF (v_log->>'student_id') = ANY(v_student_ids)
+       AND (v_log->>'group_id') = ANY(v_group_ids)
+       AND COALESCE((v_log->>'delta')::integer, 0) IN (-15, -10, -5, 5, 10, 15) THEN
+      INSERT INTO public.vn_coin_logs (id, group_id, student_id, delta, reason, log_date, created_at)
+      VALUES (
+        v_log->>'id',
+        v_log->>'group_id',
+        v_log->>'student_id',
+        (v_log->>'delta')::integer,
+        COALESCE(v_log->>'reason', ''),
+        COALESCE((v_log->>'log_date')::date, CURRENT_DATE),
+        COALESCE((v_log->>'created_at')::timestamptz, now())
+      )
+      ON CONFLICT (id) DO NOTHING;
     END IF;
   END LOOP;
 
@@ -374,5 +479,5 @@ $$;
 -- Allow anonymous Mini App clients to call ONLY these 4 safe RPCs
 GRANT EXECUTE ON FUNCTION public.vn_get_parent_portal(TEXT) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.vn_teacher_load(TEXT) TO anon, authenticated;
-GRANT EXECUTE ON FUNCTION public.vn_teacher_sync(TEXT, JSONB, JSONB) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.vn_teacher_sync(TEXT, JSONB, JSONB, JSONB) TO anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.vn_change_pin(TEXT, TEXT) TO anon, authenticated;

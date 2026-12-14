@@ -24,6 +24,10 @@ export const STATUS_CONFIG = {
   absent: { key: "absent", label: "Kelmadi", emoji: "➖", short: "Kelmadi" },
 };
 
+export const INITIAL_COINS = 100;
+export const COIN_PLUS_DELTAS = [5, 10, 15];
+export const COIN_MINUS_DELTAS = [-5, -10, -15];
+
 export const QUICK_NOTES = [
   "Daftar qolib ketgan",
   "Yarmini qilgan",
@@ -60,12 +64,22 @@ export function generateParentCode() {
   return out;
 }
 
-function ensureParentCodes(groups) {
+function normalizeCoins(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return INITIAL_COINS;
+  return Math.max(0, Math.round(num));
+}
+
+function ensureStudentDefaults(groups) {
   return (groups || []).map((g) => ({
     ...g,
     students: (g.students || []).map((st) => ({
       ...st,
       parentCode: st.parentCode || generateParentCode(),
+      coins:
+        st.coins === undefined || st.coins === null
+          ? INITIAL_COINS
+          : normalizeCoins(st.coins),
     })),
   }));
 }
@@ -143,8 +157,9 @@ function createInitialData() {
   };
 
   return {
-    groups,
+    groups: ensureStudentDefaults(groups),
     records,
+    coinLogs: [],
     selectedGroupId: g1,
   };
 }
@@ -165,10 +180,11 @@ export function loadState() {
       saveState(initial);
       return initial;
     }
-    const groups = ensureParentCodes(parsed.groups);
+    const groups = ensureStudentDefaults(parsed.groups);
     return {
       groups,
       records: parsed.records || {},
+      coinLogs: Array.isArray(parsed.coinLogs) ? parsed.coinLogs : [],
       selectedGroupId:
         parsed.selectedGroupId || (groups[0] ? groups[0].id : null),
     };
@@ -248,9 +264,20 @@ export async function cloudTeacherLoad(pin) {
     };
   });
 
+  const coinLogs = (res.coin_logs || []).map((l) => ({
+    id: l.id,
+    group_id: l.group_id,
+    student_id: l.student_id,
+    delta: Number(l.delta) || 0,
+    reason: l.reason || "",
+    log_date: l.log_date || getTodayIso(),
+    created_at: l.created_at || new Date().toISOString(),
+  }));
+
   return {
-    groups: ensureParentCodes(res.groups || []),
+    groups: ensureStudentDefaults(res.groups || []),
     records: recordsMap,
+    coinLogs,
   };
 }
 
@@ -271,10 +298,21 @@ export async function cloudTeacherSync(pin, state) {
     });
   });
 
+  const coinLogsPayload = (state.coinLogs || []).slice(0, 500).map((l) => ({
+    id: l.id,
+    group_id: l.group_id,
+    student_id: l.student_id,
+    delta: Number(l.delta) || 0,
+    reason: l.reason || "",
+    log_date: l.log_date || getTodayIso(),
+    created_at: l.created_at || new Date().toISOString(),
+  }));
+
   const res = await callSupabaseRpc("vn_teacher_sync", {
     p_pin: pin,
     p_groups: state.groups || [],
     p_records: flatRecords,
+    p_coin_logs: coinLogsPayload,
   });
 
   if (!res || !res.ok) {
@@ -306,11 +344,13 @@ export async function cloudChangeTeacherPin(oldPin, newPin) {
 
 export function buildParentShareText(student, groupName) {
   const webLink = `${MINIAPP_PUBLIC_URL}?code=${student.parentCode}`;
+  const coins = student.coins ?? INITIAL_COINS;
   return (
     `Assalomu alaykum! 👋\n` +
     `👤 O'quvchi: ${student.name} (${groupName})\n` +
+    `🪙 Coin balansi: ${coins} coin\n` +
     `🔑 Ota-ona kodi: ${student.parentCode}\n\n` +
-    `Farzandingizning uy vazifalarini jonli ko'rib borish uchun:\n` +
+    `Farzandingizning uy vazifalari va coinlarini jonli ko'rib borish uchun:\n` +
     `1️⃣ @${BOT_USERNAME} botiga kiring va "Vazifa Nazorati" tugmasini bosing\n` +
     `2️⃣ "Ota-ona" bo'limiga kirib ${student.parentCode} kodini yozing\n\n` +
     `Yoki to'g'ridan-to'g'ri havola:\n${webLink}`
