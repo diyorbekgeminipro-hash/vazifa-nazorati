@@ -186,6 +186,9 @@ function App() {
   const [activeTab, setActiveTab] = useState("check");
   const [selectedDate, setSelectedDate] = useState(() => getTodayIso());
   const [searchQuery, setSearchQuery] = useState("");
+  const [groupSearchQuery, setGroupSearchQuery] = useState("");
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [globalSearchQuery, setGlobalSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
   const [onlyUnfinishedReport, setOnlyUnfinishedReport] = useState(false);
   const [includeCoinsInReport, setIncludeCoinsInReport] = useState(true);
@@ -848,6 +851,12 @@ function App() {
       coinLogs: (prev.coinLogs || []).filter((l) => l.student_id !== student.id),
     }));
     showToast("O'quvchi o'chirildi");
+  }
+
+  async function handleCopyParentCodeOnly(student) {
+    triggerHaptic("light");
+    await copyTextSafe(student.parentCode);
+    showToast(`🔑 Kod nusxalandi: ${student.parentCode} (${student.name})`);
   }
 
   async function handleShareStudentWithParent(student, groupName) {
@@ -2372,6 +2381,25 @@ function App() {
   }
 
   function renderGroupsTab() {
+    const gq = groupSearchQuery.trim().toLowerCase();
+    const filteredGroups = gq
+      ? data.groups
+          .map((g) => {
+            const groupMatch = g.name.toLowerCase().includes(gq);
+            const matchedStudents = groupMatch
+              ? g.students
+              : g.students.filter(
+                  (st) =>
+                    st.name.toLowerCase().includes(gq) ||
+                    String(st.parentCode || "").toLowerCase().includes(gq)
+                );
+            return { ...g, students: matchedStudents };
+          })
+          .filter((g) => g.students.length > 0)
+      : data.groups;
+
+    const totalMatchedStudents = filteredGroups.reduce((sum, g) => sum + g.students.length, 0);
+
     return html`
       <div class="space-y-3 animate-fade-up">
         <div class="flex items-center justify-between">
@@ -2391,7 +2419,44 @@ function App() {
           </button>
         </div>
 
-        ${data.groups.map(
+        <!-- All-Groups Student & Code Search -->
+        <div class="relative">
+          <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm tg-hint pointer-events-none">🔍</span>
+          <input
+            type="text"
+            value=${groupSearchQuery}
+            onInput=${(e) => setGroupSearchQuery(e.target.value)}
+            placeholder="Barcha guruhlardan ism, kod yoki guruh qidirish..."
+            class="w-full tg-card tg-text pl-9 pr-9 py-2.5 rounded-2xl text-sm shadow-sm outline-none focus:ring-2 focus:ring-blue-500/40"
+          />
+          ${groupSearchQuery &&
+          html`
+            <button
+              type="button"
+              onClick=${() => setGroupSearchQuery("")}
+              class="absolute right-3 top-1/2 -translate-y-1/2 text-xs tg-hint font-bold px-1.5 py-0.5 rounded-lg tg-secondary"
+            >
+              ✕
+            </button>
+          `}
+        </div>
+
+        ${gq &&
+        html`
+          <div class="text-xs tg-hint px-1 font-semibold">
+            Topildi: <b>${totalMatchedStudents}</b> ta o'quvchi (${filteredGroups.length} ta guruhda)
+          </div>
+        `}
+
+        ${filteredGroups.length === 0
+          ? html`
+              <div class="tg-card rounded-2xl p-8 text-center space-y-2">
+                <div class="text-2xl">🔍</div>
+                <div class="text-sm font-bold">O'quvchi topilmadi</div>
+                <div class="text-xs tg-hint">Boshqa ism yoki 6 belgili kodni kiritib ko'ring.</div>
+              </div>
+            `
+          : filteredGroups.map(
           (g) => html`
             <div key=${g.id} class="tg-card rounded-2xl p-4 shadow-sm space-y-3">
               <div class="flex items-center justify-between gap-2">
@@ -2420,28 +2485,31 @@ function App() {
                 </div>
               </div>
 
-              <div class="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick=${() => {
-                    setStudentInput("");
-                    setStudentModal({ mode: "single", groupId: g.id });
-                  }}
-                  class="py-2 px-3 rounded-xl tg-secondary text-xs font-bold active:scale-95 transition-transform"
-                >
-                  + Bittalab qo'shish
-                </button>
-                <button
-                  type="button"
-                  onClick=${() => {
-                    setStudentInput("");
-                    setStudentModal({ mode: "bulk", groupId: g.id });
-                  }}
-                  class="py-2 px-3 rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400 text-xs font-bold active:scale-95 transition-transform"
-                >
-                  📋 Ko'plab qo'shish
-                </button>
-              </div>
+              ${!gq &&
+              html`
+                <div class="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick=${() => {
+                      setStudentInput("");
+                      setStudentModal({ mode: "single", groupId: g.id });
+                    }}
+                    class="py-2 px-3 rounded-xl tg-secondary text-xs font-bold active:scale-95 transition-transform"
+                  >
+                    + Bittalab qo'shish
+                  </button>
+                  <button
+                    type="button"
+                    onClick=${() => {
+                      setStudentInput("");
+                      setStudentModal({ mode: "bulk", groupId: g.id });
+                    }}
+                    class="py-2 px-3 rounded-xl bg-blue-500/10 text-blue-600 dark:text-blue-400 text-xs font-bold active:scale-95 transition-transform"
+                  >
+                    📋 Ko'plab qo'shish
+                  </button>
+                </div>
+              `}
 
               <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
                 ${g.students.length === 0
@@ -2455,7 +2523,14 @@ function App() {
                               <span class="text-sm font-semibold truncate">${st.name}</span>
                             </div>
                             <div class="text-[11px] tg-hint mt-0.5 flex items-center gap-2">
-                              <span class="font-mono">🔑 <b>${st.parentCode}</b></span>
+                              <button
+                                type="button"
+                                onClick=${() => handleCopyParentCodeOnly(st)}
+                                class="font-mono hover:text-blue-600 dark:hover:text-blue-400 active:scale-95"
+                                title="Faqat kodni nusxalash"
+                              >
+                                🔑 <b>${st.parentCode}</b>
+                              </button>
                               <span class="font-extrabold text-amber-600 dark:text-amber-400">🪙 ${st.coins ?? INITIAL_COINS}</span>
                             </div>
                           </div>
@@ -2759,6 +2834,18 @@ function App() {
           </div>
         </div>
         <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick=${() => {
+              triggerHaptic("light");
+              setGlobalSearchQuery("");
+              setGlobalSearchOpen(true);
+            }}
+            class="w-9 h-9 rounded-xl bg-blue-500/12 text-blue-600 dark:text-blue-400 flex items-center justify-center text-sm active:scale-95 transition-transform"
+            title="Barcha guruhlardan o'quvchi qidirish"
+          >
+            🔍
+          </button>
           <button
             type="button"
             onClick=${() => {
@@ -3087,6 +3174,128 @@ function App() {
           </form>
         </div>
       `}
+
+      ${globalSearchOpen &&
+      (() => {
+        const q = globalSearchQuery.trim().toLowerCase();
+        const allItems = [];
+        data.groups.forEach((g) => {
+          (g.students || []).forEach((st) => {
+            if (
+              !q ||
+              st.name.toLowerCase().includes(q) ||
+              String(st.parentCode || "").toLowerCase().includes(q) ||
+              g.name.toLowerCase().includes(q)
+            ) {
+              allItems.push({ student: st, group: g });
+            }
+          });
+        });
+
+        return html`
+          <div
+            class="fixed inset-0 z-50 bg-black/50 flex items-end justify-center"
+            onClick=${(e) => e.target === e.currentTarget && setGlobalSearchOpen(false)}
+          >
+            <div class="w-full max-w-[480px] max-h-[85vh] flex flex-col tg-card rounded-t-3xl p-5 space-y-3 animate-fade-up">
+              <div class="flex items-center justify-between">
+                <div>
+                  <h3 class="text-base font-extrabold m-0">🔍 O'quvchi qidirish</h3>
+                  <div class="text-[11px] tg-hint">Barcha guruhlar bo'yicha ism yoki kod</div>
+                </div>
+                <button
+                  type="button"
+                  onClick=${() => setGlobalSearchOpen(false)}
+                  class="w-8 h-8 rounded-xl tg-secondary tg-hint font-bold flex items-center justify-center"
+                >
+                  ✕
+                </button>
+              </div>
+
+              <div class="relative">
+                <span class="absolute left-3.5 top-1/2 -translate-y-1/2 text-sm tg-hint pointer-events-none">🔍</span>
+                <input
+                  type="text"
+                  autoFocus
+                  value=${globalSearchQuery}
+                  onInput=${(e) => setGlobalSearchQuery(e.target.value)}
+                  placeholder="Ism, familiya, kod yoki guruh yozing..."
+                  class="w-full tg-secondary tg-text pl-9 pr-9 py-2.5 rounded-2xl text-sm outline-none focus:ring-2 focus:ring-blue-500/40"
+                />
+                ${globalSearchQuery &&
+                html`
+                  <button
+                    type="button"
+                    onClick=${() => setGlobalSearchQuery("")}
+                    class="absolute right-3 top-1/2 -translate-y-1/2 text-xs tg-hint font-bold px-1.5 py-0.5 rounded-lg tg-card"
+                  >
+                    ✕
+                  </button>
+                `}
+              </div>
+
+              <div class="text-[11px] tg-hint font-semibold px-0.5">
+                ${allItems.length} ta o'quvchi ${q ? "topildi" : "jami"}
+              </div>
+
+              <div class="flex-1 overflow-y-auto divide-y divide-slate-200/60 dark:divide-slate-700/60 -mx-1 px-1">
+                ${allItems.length === 0
+                  ? html`
+                      <div class="py-10 text-center space-y-1">
+                        <div class="text-2xl">😕</div>
+                        <div class="text-sm font-bold">Hech kim topilmadi</div>
+                        <div class="text-xs tg-hint">Boshqa so'z bilan qidirib ko'ring</div>
+                      </div>
+                    `
+                  : allItems.map(
+                      ({ student: st, group: g }) => html`
+                        <div key=${`${g.id}_${st.id}`} class="py-2.5 space-y-2">
+                          <div class="flex items-start justify-between gap-2">
+                            <div class="min-w-0">
+                              <div class="text-sm font-extrabold truncate">${st.name}</div>
+                              <div class="text-[11px] tg-hint flex items-center flex-wrap gap-2 mt-0.5">
+                                <span class="px-1.5 py-0.5 rounded-md tg-secondary font-semibold">${g.name}</span>
+                                <span class="font-mono font-bold">🔑 ${st.parentCode}</span>
+                                <span class="font-extrabold text-amber-600 dark:text-amber-400">🪙 ${st.coins ?? INITIAL_COINS}</span>
+                              </div>
+                            </div>
+                          </div>
+                          <div class="grid grid-cols-3 gap-1.5">
+                            <button
+                              type="button"
+                              onClick=${() => handleCopyParentCodeOnly(st)}
+                              class="py-1.5 px-2 rounded-xl tg-secondary text-[11px] font-bold active:scale-95"
+                            >
+                              🔑 Kodni olish
+                            </button>
+                            <button
+                              type="button"
+                              onClick=${() => handleShareStudentWithParent(st, g.name)}
+                              class="py-1.5 px-2 rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold active:scale-95"
+                            >
+                              📤 Ota-onaga
+                            </button>
+                            <button
+                              type="button"
+                              onClick=${() => {
+                                selectGroup(g.id);
+                                setSearchQuery(st.name);
+                                setActiveTab("check");
+                                setGlobalSearchOpen(false);
+                              }}
+                              class="py-1.5 px-2 rounded-xl bg-blue-500/12 text-blue-600 dark:text-blue-400 text-[11px] font-bold active:scale-95"
+                            >
+                              ✓ Tekshirish
+                            </button>
+                          </div>
+                        </div>
+                      `
+                    )}
+              </div>
+            </div>
+          </div>
+        `;
+      })()}
 
       ${toast &&
       html`
