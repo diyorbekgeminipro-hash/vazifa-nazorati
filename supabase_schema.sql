@@ -87,6 +87,11 @@ DECLARE
   v_student RECORD;
   v_records JSONB;
   v_coin_logs JSONB;
+  v_leaderboard JSONB;
+  v_group_avg_pct INTEGER := 0;
+  v_group_avg_coins INTEGER := 100;
+  v_group_top_coins INTEGER := 100;
+  v_group_checked_days INTEGER := 0;
   v_done INTEGER := 0;
   v_partial INTEGER := 0;
   v_missed INTEGER := 0;
@@ -161,44 +166,84 @@ BEGIN
     v_pct := round((v_done::numeric / v_evaluated::numeric) * 100);
   END IF;
 
-  -- Group rank by completion %
-  WITH stats AS (
+  -- Group leaderboard & aggregate stats (completion % and coins)
+  WITH student_stats AS (
     SELECT
       s.id,
-      COALESCE(SUM(CASE WHEN r.status = 'done' THEN 1 ELSE 0 END), 0) AS done_cnt,
-      COALESCE(SUM(CASE WHEN r.status IN ('done','partial','missed') THEN 1 ELSE 0 END), 0) AS eval_cnt
+      s.name,
+      COALESCE(s.coins, 100) AS coins,
+      COALESCE(SUM(CASE WHEN r.status = 'done' THEN 1 ELSE 0 END), 0)::integer AS done_cnt,
+      COALESCE(SUM(CASE WHEN r.status = 'partial' THEN 1 ELSE 0 END), 0)::integer AS partial_cnt,
+      COALESCE(SUM(CASE WHEN r.status = 'missed' THEN 1 ELSE 0 END), 0)::integer AS missed_cnt,
+      COALESCE(SUM(CASE WHEN r.status = 'absent' THEN 1 ELSE 0 END), 0)::integer AS absent_cnt,
+      COALESCE(SUM(CASE WHEN r.status IN ('done','partial','missed') THEN 1 ELSE 0 END), 0)::integer AS eval_cnt
     FROM public.vn_students s
     LEFT JOIN public.vn_records r ON r.student_id = s.id
     WHERE s.group_id = v_student.group_id
-    GROUP BY s.id
+    GROUP BY s.id, s.name, s.coins
   ),
   ranked AS (
     SELECT
       id,
+      name,
+      coins,
+      done_cnt,
+      partial_cnt,
+      missed_cnt,
+      absent_cnt,
+      eval_cnt,
+      CASE WHEN eval_cnt > 0 THEN round((done_cnt::numeric / eval_cnt::numeric) * 100)::integer ELSE 0 END AS pct,
       ROW_NUMBER() OVER (
         ORDER BY
           CASE WHEN eval_cnt > 0 THEN (done_cnt::numeric / eval_cnt::numeric) ELSE 0 END DESC,
           done_cnt DESC,
+          name ASC,
           id ASC
-      ) AS rnk,
-      COUNT(*) OVER () AS total_cnt
-    FROM stats
+      )::integer AS hw_rnk,
+      ROW_NUMBER() OVER (ORDER BY coins DESC, name ASC, id ASC)::integer AS coin_rnk,
+      COUNT(*) OVER ()::integer AS total_cnt
+    FROM student_stats
   )
-  SELECT rnk, total_cnt INTO v_rank, v_group_size
-  FROM ranked
-  WHERE id = v_student.id;
+  SELECT
+    (SELECT hw_rnk FROM ranked WHERE id = v_student.id),
+    (SELECT coin_rnk FROM ranked WHERE id = v_student.id),
+    COALESCE((SELECT MAX(total_cnt) FROM ranked), 1),
+    COALESCE(round(AVG(pct))::integer, 0),
+    COALESCE(round(AVG(coins))::integer, 100),
+    COALESCE(MAX(coins), 100),
+    COALESCE(
+      jsonb_agg(
+        jsonb_build_object(
+          'id', id,
+          'name', name,
+          'coins', coins,
+          'done', done_cnt,
+          'partial', partial_cnt,
+          'missed', missed_cnt,
+          'absent', absent_cnt,
+          'evaluated', eval_cnt,
+          'pct', pct,
+          'hw_rank', hw_rnk,
+          'coin_rank', coin_rnk,
+          'is_me', (id = v_student.id)
+        ) ORDER BY coin_rnk ASC
+      ),
+      '[]'::jsonb
+    )
+  INTO
+    v_rank,
+    v_coin_rank,
+    v_group_size,
+    v_group_avg_pct,
+    v_group_avg_coins,
+    v_group_top_coins,
+    v_leaderboard
+  FROM ranked;
 
-  -- Group rank by coins
-  WITH coin_ranked AS (
-    SELECT
-      id,
-      ROW_NUMBER() OVER (ORDER BY coins DESC, name ASC, id ASC) AS c_rnk
-    FROM public.vn_students
-    WHERE group_id = v_student.group_id
-  )
-  SELECT c_rnk INTO v_coin_rank
-  FROM coin_ranked
-  WHERE id = v_student.id;
+  SELECT COUNT(DISTINCT record_date)::integer
+  INTO v_group_checked_days
+  FROM public.vn_records
+  WHERE group_id = v_student.group_id AND status IS NOT NULL;
 
   -- Recent coin logs (latest 50)
   SELECT COALESCE(
@@ -244,6 +289,14 @@ BEGIN
       'coins', COALESCE(v_student.coins, 100),
       'group_size', COALESCE(v_group_size, 1)
     ),
+    'group_stats', jsonb_build_object(
+      'avg_pct', COALESCE(v_group_avg_pct, 0),
+      'avg_coins', COALESCE(v_group_avg_coins, 100),
+      'top_coins', COALESCE(v_group_top_coins, 100),
+      'checked_days', COALESCE(v_group_checked_days, 0),
+      'group_size', COALESCE(v_group_size, 1)
+    ),
+    'leaderboard', COALESCE(v_leaderboard, '[]'::jsonb),
     'records', v_records,
     'coin_logs', v_coin_logs
   );

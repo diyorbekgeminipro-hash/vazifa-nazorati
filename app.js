@@ -22,6 +22,7 @@ import {
   loadState,
   saveAuthSession,
   saveState,
+  shiftDateIso,
 } from "./storage.js?v=4";
 
 const html = htm.bind(React.createElement);
@@ -126,6 +127,12 @@ function TabIcon({ name }) {
     strokeLinecap: "round",
     strokeLinejoin: "round",
   };
+  if (name === "home") {
+    return html`<svg ...${props}><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/><path d="M9 21v-6h6v6"/></svg>`;
+  }
+  if (name === "trophy") {
+    return html`<svg ...${props}><path d="M8 21h8"/><path d="M12 17v4"/><path d="M7 4h10v5a5 5 0 0 1-10 0V4z"/><path d="M7 6H4a1 1 0 0 0-1 1v1a3 3 0 0 0 3 3h1"/><path d="M17 6h3a1 1 0 0 1 1 1v1a3 3 0 0 1-3 3h-1"/></svg>`;
+  }
   if (name === "check") {
     return html`<svg ...${props}><rect x="4" y="4" width="16" height="16" rx="3"/><polyline points="9 12 11 14 15 10"/></svg>`;
   }
@@ -168,6 +175,9 @@ function App() {
   const [parentData, setParentData] = useState(null);
   const [parentLoading, setParentLoading] = useState(false);
   const [parentError, setParentError] = useState("");
+  const [parentTab, setParentTab] = useState("home"); // 'home' | 'stats' | 'rating'
+  const [parentStatsPeriod, setParentStatsPeriod] = useState("30"); // '7' | '30' | 'all'
+  const [parentRatingMode, setParentRatingMode] = useState("coins"); // 'coins' | 'homework'
 
   // Teacher app state
   const [data, setData] = useState(() => loadState());
@@ -1090,9 +1100,756 @@ function App() {
   // -------------------------------------------------------------------------
   if (appMode === "parent") {
     const todayIso = getTodayIso();
-    const todayRec = parentData?.records?.find((r) => r.date === todayIso) || null;
+    const records = Array.isArray(parentData?.records) ? parentData.records : [];
+    const coinLogs = Array.isArray(parentData?.coin_logs) ? parentData.coin_logs : [];
+    const leaderboard = Array.isArray(parentData?.leaderboard) ? parentData.leaderboard : [];
+    const groupStatsCloud = parentData?.group_stats || null;
+    const todayRec = records.find((r) => r.date === todayIso) || null;
     const st = parentData?.student;
     const stats = parentData?.stats;
+
+    const parentNavTabs = [
+      { id: "home", label: "Asosiy", icon: "home" },
+      { id: "stats", label: "Statistika", icon: "stats" },
+      { id: "rating", label: "Reyting", icon: "trophy" },
+    ];
+
+    const studentCoins = stats?.coins ?? st?.coins ?? INITIAL_COINS;
+
+    // Best streak across all records (ignoring absent)
+    let bestStreak = 0;
+    let runningStreak = 0;
+    [...records]
+      .sort((a, b) => (a.date > b.date ? 1 : -1))
+      .forEach((r) => {
+        if (r.status === "absent" || !r.status) return;
+        if (r.status === "done") {
+          runningStreak += 1;
+          if (runningStreak > bestStreak) bestStreak = runningStreak;
+        } else {
+          runningStreak = 0;
+        }
+      });
+
+    // Period-filtered homework stats
+    const periodCutoff =
+      parentStatsPeriod === "7"
+        ? shiftDateIso(todayIso, -6)
+        : parentStatsPeriod === "30"
+        ? shiftDateIso(todayIso, -29)
+        : null;
+
+    const periodRecords = periodCutoff
+      ? records.filter((r) => r.date >= periodCutoff)
+      : records;
+
+    let pDone = 0;
+    let pPartial = 0;
+    let pMissed = 0;
+    let pAbsent = 0;
+    periodRecords.forEach((r) => {
+      if (r.status === "done") pDone += 1;
+      else if (r.status === "partial") pPartial += 1;
+      else if (r.status === "missed") pMissed += 1;
+      else if (r.status === "absent") pAbsent += 1;
+    });
+    const pEval = pDone + pPartial + pMissed;
+    const pTotal = pEval + pAbsent;
+    const pPct = pEval > 0 ? Math.round((pDone / pEval) * 100) : 0;
+    const pAttendance = pTotal > 0 ? Math.round((pEval / pTotal) * 100) : 0;
+
+    // Coin summary for selected period
+    const periodCoinLogs = periodCutoff
+      ? coinLogs.filter((l) => (l.date || "") >= periodCutoff)
+      : coinLogs;
+    let coinEarned = 0;
+    let coinDeducted = 0;
+    periodCoinLogs.forEach((l) => {
+      const d = Number(l.delta) || 0;
+      if (d > 0) coinEarned += d;
+      else if (d < 0) coinDeducted += Math.abs(d);
+    });
+    const coinNet = coinEarned - coinDeducted;
+
+    // Last 14 days visual activity map
+    const recByDate = {};
+    records.forEach((r) => {
+      recByDate[r.date] = r;
+    });
+    const last14Days = [];
+    for (let i = 13; i >= 0; i--) {
+      const iso = shiftDateIso(todayIso, -i);
+      const dayNum = Number(iso.split("-")[2]);
+      last14Days.push({
+        iso,
+        dayNum,
+        rec: recByDate[iso] || null,
+        isToday: iso === todayIso,
+      });
+    }
+
+    function renderParentHomeTab() {
+      return html`
+        <!-- Hero Card -->
+        <div class="rounded-3xl p-5 bg-gradient-to-br from-slate-900 to-blue-950 text-white shadow-md space-y-4">
+          <div class="flex items-start justify-between gap-2">
+            <div>
+              <div class="text-xs text-blue-200 font-semibold">${st.group_name}</div>
+              <div class="text-xl font-black mt-0.5">${st.name}</div>
+            </div>
+            ${stats.evaluated > 0 && stats.pct < 50
+              ? html`<span class="px-2.5 py-1 rounded-full bg-rose-500/25 text-rose-200 text-[11px] font-extrabold">⚠️ Nazorat kerak</span>`
+              : html`<span class="px-2.5 py-1 rounded-full bg-emerald-500/25 text-emerald-200 text-[11px] font-extrabold">☁️ Jonli</span>`}
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <div class="rounded-2xl bg-amber-400/20 border border-amber-300/25 p-3 text-center">
+              <div class="text-2xl font-black text-amber-300">🪙 ${studentCoins}</div>
+              <div class="text-[11px] text-amber-100/90 mt-0.5">Jami coin</div>
+            </div>
+            <button
+              type="button"
+              onClick=${() => {
+                triggerHaptic("light");
+                setParentTab("rating");
+              }}
+              class="rounded-2xl bg-white/10 hover:bg-white/15 active:scale-[0.98] transition p-3 text-center"
+            >
+              <div class="text-2xl font-black text-amber-200">#${stats.coin_rank ?? stats.rank}</div>
+              <div class="text-[11px] text-slate-300 mt-0.5">Coin reytingi (${stats.group_size} tadan) →</div>
+            </button>
+            <button
+              type="button"
+              onClick=${() => {
+                triggerHaptic("light");
+                setParentTab("stats");
+              }}
+              class="rounded-2xl bg-white/10 hover:bg-white/15 active:scale-[0.98] transition p-2.5 text-center"
+            >
+              <div class="text-lg font-black text-emerald-300">${stats.pct}%</div>
+              <div class="text-[11px] text-slate-300 mt-0.5">Bajarilish →</div>
+            </button>
+            <div class="rounded-2xl bg-white/10 p-2.5 text-center">
+              <div class="text-lg font-black text-sky-300">🔥 ${stats.streak}</div>
+              <div class="text-[11px] text-slate-300 mt-0.5">Ketma-ket</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Today's Status -->
+        <div class="tg-card rounded-2xl p-4 shadow-sm space-y-2">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-bold uppercase tracking-wider tg-hint">Bugungi holat</span>
+            <span class="text-xs tg-hint">${formatUzDate(todayIso)}</span>
+          </div>
+          ${todayRec && STATUS_CONFIG[todayRec.status]
+            ? html`
+                <div class="flex items-center gap-3 pt-1">
+                  <div class="text-2xl">${STATUS_CONFIG[todayRec.status].emoji}</div>
+                  <div>
+                    <div class="font-extrabold text-base">${STATUS_CONFIG[todayRec.status].label}</div>
+                    ${todayRec.note &&
+                    html`<div class="text-xs tg-hint mt-0.5">💬 Izoh: "${todayRec.note}"</div>`}
+                  </div>
+                </div>
+              `
+            : html`
+                <div class="text-sm tg-hint py-1">
+                  Bugungi uy vazifasi hali tekshirilmagan.
+                </div>
+              `}
+        </div>
+
+        <!-- Summary Counts -->
+        <div class="grid grid-cols-4 gap-2 text-center text-xs">
+          <div class="tg-card rounded-2xl py-2.5">
+            <div class="font-black text-base text-emerald-600 dark:text-emerald-400">${stats.done}</div>
+            <div class="tg-hint text-[11px]">✅ Bajardi</div>
+          </div>
+          <div class="tg-card rounded-2xl py-2.5">
+            <div class="font-black text-base text-amber-600 dark:text-amber-400">${stats.partial}</div>
+            <div class="tg-hint text-[11px]">⚠️ Chala</div>
+          </div>
+          <div class="tg-card rounded-2xl py-2.5">
+            <div class="font-black text-base text-rose-600 dark:text-rose-400">${stats.missed}</div>
+            <div class="tg-hint text-[11px]">❌ Yo'q</div>
+          </div>
+          <div class="tg-card rounded-2xl py-2.5">
+            <div class="font-black text-base text-slate-500">${stats.absent}</div>
+            <div class="tg-hint text-[11px]">➖ Kelmadi</div>
+          </div>
+        </div>
+
+        <!-- Coin History -->
+        <div class="tg-card rounded-2xl p-4 shadow-sm space-y-2.5">
+          <div class="flex items-center justify-between">
+            <h2 class="text-[15px] font-extrabold m-0">🪙 Coin tarixi</h2>
+            <span class="text-xs font-extrabold text-amber-600 dark:text-amber-400">
+              ${studentCoins} coin
+            </span>
+          </div>
+          ${coinLogs.length === 0
+            ? html`<div class="py-4 text-center text-xs tg-hint">Hali coin o'zgarishlari yo'q (boshlang'ich: ${INITIAL_COINS} coin).</div>`
+            : html`
+                <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
+                  ${coinLogs.map((log) => {
+                    const isPlus = Number(log.delta) > 0;
+                    return html`
+                      <div key=${log.id} class="py-2 flex items-center justify-between gap-3">
+                        <div class="min-w-0">
+                          <div class="text-sm font-bold truncate">
+                            ${log.reason || (isPlus ? "Rag'batlantirish" : "Jarima")}
+                          </div>
+                          <div class="text-[11px] tg-hint">${formatUzDate(log.date)}</div>
+                        </div>
+                        <span
+                          class=${`shrink-0 px-2.5 py-1 rounded-xl text-xs font-extrabold ${
+                            isPlus
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                          }`}
+                        >
+                          ${isPlus ? `+${log.delta}` : log.delta} 🪙
+                        </span>
+                      </div>
+                    `;
+                  })}
+                </div>
+              `}
+        </div>
+
+        <!-- Full History -->
+        <div class="tg-card rounded-2xl p-4 shadow-sm space-y-2.5">
+          <h2 class="text-[15px] font-extrabold m-0">Uy vazifalari tarixi</h2>
+          ${records.length === 0
+            ? html`<div class="py-6 text-center text-sm tg-hint">Hali yozuvlar yo'q.</div>`
+            : html`
+                <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
+                  ${records.map((r) => {
+                    const cfg = STATUS_CONFIG[r.status] || { emoji: "⬜", label: "Belgilanmagan" };
+                    return html`
+                      <div key=${r.date} class="py-2.5 flex items-start justify-between gap-3">
+                        <div>
+                          <div class="text-sm font-bold">${formatUzDate(r.date)}</div>
+                          ${r.note &&
+                          html`<div class="text-xs tg-hint mt-0.5">💬 ${r.note}</div>`}
+                        </div>
+                        <span class="shrink-0 px-2.5 py-1 rounded-xl tg-secondary text-xs font-bold">
+                          ${cfg.emoji} ${cfg.label}
+                        </span>
+                      </div>
+                    `;
+                  })}
+                </div>
+              `}
+        </div>
+      `;
+    }
+
+    function renderParentStatsTab() {
+      const avgPct = groupStatsCloud ? Number(groupStatsCloud.avg_pct) || 0 : null;
+      const avgCoins = groupStatsCloud ? Number(groupStatsCloud.avg_coins) || INITIAL_COINS : null;
+      const maxCompareCoins = Math.max(
+        INITIAL_COINS,
+        studentCoins,
+        avgCoins || INITIAL_COINS,
+        Number(groupStatsCloud?.top_coins) || INITIAL_COINS
+      );
+      const pctDiff = avgPct !== null ? stats.pct - avgPct : null;
+      const coinDiff = avgCoins !== null ? studentCoins - avgCoins : null;
+
+      return html`
+        <!-- Period selector -->
+        <div class="grid grid-cols-3 gap-1.5 p-1 rounded-2xl tg-card shadow-sm">
+          ${[
+            { key: "7", label: "7 kun" },
+            { key: "30", label: "30 kun" },
+            { key: "all", label: "Hammasi" },
+          ].map(
+            (opt) => html`
+              <button
+                key=${opt.key}
+                type="button"
+                onClick=${() => {
+                  triggerHaptic("light");
+                  setParentStatsPeriod(opt.key);
+                }}
+                class=${`py-2 rounded-xl text-xs font-extrabold transition-all ${
+                  parentStatsPeriod === opt.key
+                    ? "bg-blue-600 text-white shadow-sm"
+                    : "tg-hint"
+                }`}
+              >
+                ${opt.label}
+              </button>
+            `
+          )}
+        </div>
+
+        <!-- Completion & Attendance Card -->
+        <div class="tg-card rounded-2xl p-4 shadow-sm space-y-3.5">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="text-xs font-bold uppercase tracking-wider tg-hint">Vazifa bajarilishi</div>
+              <div class="text-2xl font-black mt-0.5">
+                ${pPct}%
+                <span class="text-xs font-semibold tg-hint ml-1.5">
+                  (${pDone}/${pEval} dars)
+                </span>
+              </div>
+            </div>
+            <div class="text-right">
+              <div class="text-[11px] tg-hint font-semibold">Davomat</div>
+              <div class="text-base font-extrabold text-blue-600 dark:text-blue-400">
+                ${pTotal > 0 ? `${pAttendance}%` : "—"}
+              </div>
+            </div>
+          </div>
+
+          <div class="w-full h-3 rounded-full tg-secondary overflow-hidden">
+            <div
+              class=${`h-full rounded-full transition-all duration-300 ${
+                pPct >= 80
+                  ? "bg-emerald-500"
+                  : pPct >= 50
+                  ? "bg-amber-500"
+                  : "bg-rose-500"
+              }`}
+              style=${{ width: `${pPct}%` }}
+            ></div>
+          </div>
+
+          <div class="grid grid-cols-4 gap-2 text-center pt-1">
+            <div class="rounded-xl tg-secondary py-2">
+              <div class="text-sm font-black text-emerald-600 dark:text-emerald-400">${pDone}</div>
+              <div class="text-[10px] tg-hint">✅ Bajardi</div>
+            </div>
+            <div class="rounded-xl tg-secondary py-2">
+              <div class="text-sm font-black text-amber-600 dark:text-amber-400">${pPartial}</div>
+              <div class="text-[10px] tg-hint">⚠️ Chala</div>
+            </div>
+            <div class="rounded-xl tg-secondary py-2">
+              <div class="text-sm font-black text-rose-600 dark:text-rose-400">${pMissed}</div>
+              <div class="text-[10px] tg-hint">❌ Yo'q</div>
+            </div>
+            <div class="rounded-xl tg-secondary py-2">
+              <div class="text-sm font-black text-slate-500">${pAbsent}</div>
+              <div class="text-[10px] tg-hint">➖ Kelmadi</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 14-day Activity Strip -->
+        <div class="tg-card rounded-2xl p-4 shadow-sm space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-[15px] font-extrabold m-0">📅 Oxirgi 14 kun</h2>
+            <span class="text-[11px] tg-hint">Chapdan o'ngga</span>
+          </div>
+          <div class="grid grid-cols-7 gap-1.5">
+            ${last14Days.map((d) => {
+              const status = d.rec?.status;
+              let tileClass = "tg-secondary tg-hint";
+              let icon = "·";
+              if (status === "done") {
+                tileClass = "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30";
+                icon = "✅";
+              } else if (status === "partial") {
+                tileClass = "bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30";
+                icon = "⚠️";
+              } else if (status === "missed") {
+                tileClass = "bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30";
+                icon = "❌";
+              } else if (status === "absent") {
+                tileClass = "bg-slate-400/15 text-slate-500 border border-slate-400/25";
+                icon = "➖";
+              }
+              return html`
+                <div
+                  key=${d.iso}
+                  title=${`${formatUzDate(d.iso)}${status && STATUS_CONFIG[status] ? ` — ${STATUS_CONFIG[status].label}` : ""}`}
+                  class=${`rounded-xl py-1.5 flex flex-col items-center justify-center ${tileClass} ${
+                    d.isToday ? "ring-2 ring-blue-500/60" : ""
+                  }`}
+                >
+                  <span class="text-xs leading-none">${icon}</span>
+                  <span class="text-[10px] font-bold mt-1 opacity-80">${d.dayNum}</span>
+                </div>
+              `;
+            })}
+          </div>
+        </div>
+
+        <!-- Comparison with Group Average -->
+        ${groupStatsCloud &&
+        html`
+          <div class="tg-card rounded-2xl p-4 shadow-sm space-y-3.5">
+            <div class="flex items-center justify-between">
+              <h2 class="text-[15px] font-extrabold m-0">📊 Guruh bilan solishtirish</h2>
+              <span class="text-[11px] tg-hint">${groupStatsCloud.group_size} o'quvchi</span>
+            </div>
+
+            <!-- Homework % comparison -->
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-bold">Vazifa bajarilishi</span>
+                <span
+                  class=${`font-extrabold ${
+                    pctDiff >= 0
+                      ? "text-emerald-600 dark:text-emerald-400"
+                      : "text-rose-600 dark:text-rose-400"
+                  }`}
+                >
+                  ${pctDiff >= 0 ? `+${pctDiff}% yuqori` : `${pctDiff}% past`}
+                </span>
+              </div>
+              <div class="space-y-1">
+                <div class="flex items-center gap-2 text-[11px]">
+                  <span class="w-24 shrink-0 font-bold truncate">Farzandingiz</span>
+                  <div class="flex-1 h-2 rounded-full tg-secondary overflow-hidden">
+                    <div
+                      class="h-full rounded-full bg-blue-600"
+                      style=${{ width: `${stats.pct}%` }}
+                    ></div>
+                  </div>
+                  <span class="w-9 text-right font-extrabold">${stats.pct}%</span>
+                </div>
+                <div class="flex items-center gap-2 text-[11px] tg-hint">
+                  <span class="w-24 shrink-0 truncate">Guruh o'rtachasi</span>
+                  <div class="flex-1 h-2 rounded-full tg-secondary overflow-hidden">
+                    <div
+                      class="h-full rounded-full bg-slate-400 dark:bg-slate-500"
+                      style=${{ width: `${avgPct}%` }}
+                    ></div>
+                  </div>
+                  <span class="w-9 text-right font-bold">${avgPct}%</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Coins comparison -->
+            <div class="space-y-1.5 pt-1 border-t border-slate-200/60 dark:border-slate-700/60">
+              <div class="flex items-center justify-between text-xs">
+                <span class="font-bold">🪙 Coin ko'rsatkichi</span>
+                <span
+                  class=${`font-extrabold ${
+                    coinDiff >= 0
+                      ? "text-amber-600 dark:text-amber-400"
+                      : "text-rose-600 dark:text-rose-400"
+                  }`}
+                >
+                  ${coinDiff >= 0 ? `+${coinDiff} ko'p` : `${coinDiff} kam`}
+                </span>
+              </div>
+              <div class="space-y-1">
+                <div class="flex items-center gap-2 text-[11px]">
+                  <span class="w-24 shrink-0 font-bold truncate">Farzandingiz</span>
+                  <div class="flex-1 h-2 rounded-full tg-secondary overflow-hidden">
+                    <div
+                      class="h-full rounded-full bg-gradient-to-r from-amber-500 to-yellow-400"
+                      style=${{ width: `${Math.min(100, Math.round((studentCoins / maxCompareCoins) * 100))}%` }}
+                    ></div>
+                  </div>
+                  <span class="w-9 text-right font-extrabold">${studentCoins}</span>
+                </div>
+                <div class="flex items-center gap-2 text-[11px] tg-hint">
+                  <span class="w-24 shrink-0 truncate">Guruh o'rtachasi</span>
+                  <div class="flex-1 h-2 rounded-full tg-secondary overflow-hidden">
+                    <div
+                      class="h-full rounded-full bg-slate-400 dark:bg-slate-500"
+                      style=${{ width: `${Math.min(100, Math.round((avgCoins / maxCompareCoins) * 100))}%` }}
+                    ></div>
+                  </div>
+                  <span class="w-9 text-right font-bold">${avgCoins}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        `}
+
+        <!-- Coin & Streak Analytics -->
+        <div class="tg-card rounded-2xl p-4 shadow-sm space-y-3">
+          <h2 class="text-[15px] font-extrabold m-0">🪙 Coin va intizom tahlili</h2>
+          <div class="grid grid-cols-3 gap-2 text-center">
+            <div class="rounded-xl bg-emerald-500/10 py-2.5 px-1">
+              <div class="text-sm font-black text-emerald-600 dark:text-emerald-400">+${coinEarned}</div>
+              <div class="text-[10px] tg-hint mt-0.5">Rag'bat</div>
+            </div>
+            <div class="rounded-xl bg-rose-500/10 py-2.5 px-1">
+              <div class="text-sm font-black text-rose-600 dark:text-rose-400">-${coinDeducted}</div>
+              <div class="text-[10px] tg-hint mt-0.5">Jarima</div>
+            </div>
+            <div class="rounded-xl bg-amber-500/10 py-2.5 px-1">
+              <div class="text-sm font-black text-amber-600 dark:text-amber-400">
+                ${coinNet > 0 ? `+${coinNet}` : coinNet}
+              </div>
+              <div class="text-[10px] tg-hint mt-0.5">Sof o'zgarish</div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <div class="rounded-xl tg-secondary p-3 flex items-center gap-2.5">
+              <span class="text-xl">🔥</span>
+              <div>
+                <div class="text-base font-black leading-tight">${stats.streak} kun</div>
+                <div class="text-[11px] tg-hint">Hozirgi ketma-ketlik</div>
+              </div>
+            </div>
+            <div class="rounded-xl tg-secondary p-3 flex items-center gap-2.5">
+              <span class="text-xl">🏅</span>
+              <div>
+                <div class="text-base font-black leading-tight">${Math.max(bestStreak, stats.streak)} kun</div>
+                <div class="text-[11px] tg-hint">Eng yaxshi rekord</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderParentRatingTab() {
+      const sortedList = [...leaderboard].sort((a, b) =>
+        parentRatingMode === "coins"
+          ? (a.coin_rank || 0) - (b.coin_rank || 0)
+          : (a.hw_rank || 0) - (b.hw_rank || 0)
+      );
+      const maxCoins = Math.max(
+        INITIAL_COINS,
+        ...sortedList.map((item) => Number(item.coins) || 0)
+      );
+      const myIdx = sortedList.findIndex((item) => item.is_me || item.id === st.id);
+      const myItem = myIdx >= 0 ? sortedList[myIdx] : null;
+      const aheadItem = myIdx > 0 ? sortedList[myIdx - 1] : null;
+
+      let gapHint = "";
+      if (myIdx === 0 && sortedList.length > 0) {
+        gapHint = "🏆 Guruhda 1-o'rindasiz! Ajoyib natija!";
+      } else if (myItem && aheadItem) {
+        if (parentRatingMode === "coins") {
+          const diff = Math.max(0, (aheadItem.coins || 0) - (myItem.coins || 0));
+          gapHint =
+            diff > 0
+              ? `⬆️ Keyingi o'ringa chiqish uchun yana ${diff + 1} coin kerak`
+              : `⚡ ${myIdx}-o'rin bilan coinlar teng!`;
+        } else {
+          const diff = Math.max(0, (aheadItem.pct || 0) - (myItem.pct || 0));
+          gapHint =
+            diff > 0
+              ? `⬆️ Keyingi o'ringa chiqish uchun yana +${diff}% kerak`
+              : `⚡ ${myIdx}-o'rin bilan bajarilish foizi teng!`;
+        }
+      }
+
+      const podiumTop3 = sortedList.length >= 3 ? [sortedList[1], sortedList[0], sortedList[2]] : [];
+
+      return html`
+        <!-- Child Standing Banner -->
+        <div class="rounded-3xl p-4 bg-gradient-to-br from-slate-900 to-indigo-950 text-white shadow-md space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <div class="text-xs text-indigo-200 font-semibold">${st.group_name}</div>
+              <div class="text-lg font-black mt-0.5">${st.name}</div>
+            </div>
+            <span class="px-2.5 py-1 rounded-full bg-white/15 text-xs font-extrabold">
+              ${stats.group_size} o'quvchi
+            </span>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <div class="rounded-2xl bg-amber-400/20 border border-amber-300/25 p-2.5 text-center">
+              <div class="text-xl font-black text-amber-300">#${stats.coin_rank ?? stats.rank}</div>
+              <div class="text-[11px] text-amber-100/90">🪙 Coin reytingi</div>
+            </div>
+            <div class="rounded-2xl bg-white/10 p-2.5 text-center">
+              <div class="text-xl font-black text-emerald-300">#${stats.rank}</div>
+              <div class="text-[11px] text-slate-300">📚 Vazifa reytingi</div>
+            </div>
+          </div>
+
+          ${gapHint &&
+          html`
+            <div class="text-xs font-semibold text-indigo-100 bg-white/10 rounded-xl px-3 py-2 text-center">
+              ${gapHint}
+            </div>
+          `}
+        </div>
+
+        <!-- Mode Switcher -->
+        <div class="grid grid-cols-2 gap-1.5 p-1 rounded-2xl tg-card shadow-sm">
+          <button
+            type="button"
+            onClick=${() => {
+              triggerHaptic("light");
+              setParentRatingMode("coins");
+            }}
+            class=${`py-2 rounded-xl text-xs font-extrabold transition-all ${
+              parentRatingMode === "coins"
+                ? "bg-amber-500 text-white shadow-sm"
+                : "tg-hint"
+            }`}
+          >
+            🪙 Coin reytingi
+          </button>
+          <button
+            type="button"
+            onClick=${() => {
+              triggerHaptic("light");
+              setParentRatingMode("homework");
+            }}
+            class=${`py-2 rounded-xl text-xs font-extrabold transition-all ${
+              parentRatingMode === "homework"
+                ? "bg-blue-600 text-white shadow-sm"
+                : "tg-hint"
+            }`}
+          >
+            📚 Bajarilish reytingi
+          </button>
+        </div>
+
+        ${sortedList.length === 0
+          ? html`
+              <div class="tg-card rounded-2xl p-6 text-center space-y-2">
+                <div class="text-2xl">🏆</div>
+                <div class="text-sm font-bold">Guruh reytingi hali yoqilmagan</div>
+                <div class="text-xs tg-hint">
+                  O'qituvchi Supabase SQL Editor'da yangilangan <code>supabase_schema.sql</code> skriptini ishga tushirgandan so'ng guruh reytingi avtomatik ko'rinadi.
+                </div>
+              </div>
+            `
+          : html`
+              <!-- Top 3 Podium -->
+              ${podiumTop3.length === 3 &&
+              html`
+                <div class="grid grid-cols-3 gap-2 items-end pt-1">
+                  ${podiumTop3.map((item, pIdx) => {
+                    const rankPos = pIdx === 0 ? 2 : pIdx === 1 ? 1 : 3;
+                    const medal = rankPos === 1 ? "🥇" : rankPos === 2 ? "🥈" : "🥉";
+                    const isMe = item.is_me || item.id === st.id;
+                    const shortName = String(item.name || "").split(" ").slice(0, 2).join(" ");
+                    return html`
+                      <div
+                        key=${item.id}
+                        class=${`tg-card rounded-2xl p-2.5 text-center shadow-sm flex flex-col items-center justify-end ${
+                          rankPos === 1
+                            ? "py-4 border border-amber-400/50 bg-amber-500/5"
+                            : "py-3"
+                        } ${isMe ? "ring-2 ring-blue-500" : ""}`}
+                      >
+                        <div class=${rankPos === 1 ? "text-2xl" : "text-xl"}>${medal}</div>
+                        <div class="text-xs font-extrabold mt-1 line-clamp-2 leading-tight">
+                          ${shortName}
+                        </div>
+                        <div
+                          class=${`mt-1.5 text-xs font-black px-2 py-0.5 rounded-lg ${
+                            parentRatingMode === "coins"
+                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              : "bg-blue-500/15 text-blue-700 dark:text-blue-300"
+                          }`}
+                        >
+                          ${parentRatingMode === "coins" ? `🪙 ${item.coins}` : `${item.pct}%`}
+                        </div>
+                      </div>
+                    `;
+                  })}
+                </div>
+              `}
+
+              <!-- Full Group Leaderboard -->
+              <div class="tg-card rounded-2xl p-4 shadow-sm space-y-3">
+                <div class="flex items-center justify-between">
+                  <h2 class="text-[15px] font-extrabold m-0">
+                    ${parentRatingMode === "coins"
+                      ? "🏆 Guruh coin reytingi"
+                      : "📚 Guruh bajarilish reytingi"}
+                  </h2>
+                  <span class="text-xs tg-hint">${sortedList.length} o'quvchi</span>
+                </div>
+
+                <div class="space-y-2.5">
+                  ${sortedList.map((item, idx) => {
+                    const isMe = item.is_me || item.id === st.id;
+                    const coinBarPct = Math.min(100, Math.round(((item.coins || 0) / maxCoins) * 100));
+                    return html`
+                      <div
+                        key=${item.id}
+                        class=${`rounded-2xl p-2.5 space-y-1.5 transition-all ${
+                          isMe
+                            ? "bg-blue-500/10 border border-blue-500/40"
+                            : "tg-secondary/60"
+                        }`}
+                      >
+                        <div class="flex items-center justify-between gap-2">
+                          <div class="flex items-center gap-2 min-w-0">
+                            <span
+                              class=${`w-6 h-6 rounded-lg text-xs font-extrabold flex items-center justify-center shrink-0 ${
+                                idx === 0
+                                  ? "bg-amber-400/25 text-amber-700 dark:text-amber-300"
+                                  : idx === 1
+                                  ? "bg-slate-400/20 text-slate-700 dark:text-slate-200"
+                                  : idx === 2
+                                  ? "bg-orange-400/20 text-orange-700 dark:text-orange-300"
+                                  : "tg-secondary tg-hint"
+                              }`}
+                            >
+                              ${idx === 0 ? "🥇" : idx === 1 ? "🥈" : idx === 2 ? "🥉" : idx + 1}
+                            </span>
+                            <div class="min-w-0">
+                              <div class="text-sm font-bold truncate flex items-center gap-1.5">
+                                <span class="truncate">${item.name}</span>
+                                ${isMe &&
+                                html`
+                                  <span class="shrink-0 px-1.5 py-0.5 rounded-md bg-blue-600 text-white text-[9px] font-extrabold">
+                                    Siz
+                                  </span>
+                                `}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div class="flex items-center gap-1.5 shrink-0">
+                            ${parentRatingMode === "coins"
+                              ? html`
+                                  <span class="px-2 py-0.5 rounded-lg bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-extrabold">
+                                    🪙 ${item.coins}
+                                  </span>
+                                `
+                              : html`
+                                  <span class="text-xs font-bold text-amber-600 dark:text-amber-400">🪙 ${item.coins}</span>
+                                  <span class="text-sm font-extrabold">${item.pct}%</span>
+                                `}
+                          </div>
+                        </div>
+
+                        <div class="w-full h-1.5 rounded-full tg-secondary overflow-hidden">
+                          <div
+                            class=${`h-full rounded-full transition-all duration-300 ${
+                              parentRatingMode === "coins"
+                                ? "bg-gradient-to-r from-amber-500 to-yellow-400"
+                                : item.pct >= 80
+                                ? "bg-emerald-500"
+                                : item.pct >= 50
+                                ? "bg-amber-500"
+                                : "bg-rose-500"
+                            }`}
+                            style=${{ width: `${parentRatingMode === "coins" ? coinBarPct : item.pct}%` }}
+                          ></div>
+                        </div>
+
+                        <div class="flex items-center gap-3 text-[11px] tg-hint">
+                          <span>✅ ${item.done}</span>
+                          <span>⚠️ ${item.partial}</span>
+                          <span>❌ ${item.missed}</span>
+                          <span>➖ ${item.absent}</span>
+                          ${parentRatingMode === "coins" &&
+                          html`<span class="ml-auto font-bold">${item.pct}% vazifa</span>`}
+                        </div>
+                      </div>
+                    `;
+                  })}
+                </div>
+              </div>
+            `}
+      `;
+    }
 
     return html`
       <div class="app-container flex flex-col">
@@ -1133,7 +1890,7 @@ function App() {
           </div>
         </header>
 
-        <main class="flex-1 px-3.5 pt-3.5 pb-10 space-y-3 animate-fade-up">
+        <main class="flex-1 px-3.5 pt-3.5 pb-28 space-y-3 animate-fade-up">
           ${parentLoading
             ? html`<div class="tg-card rounded-2xl p-10 text-center text-sm tg-hint">Cloud'dan yuklanmoqda...</div>`
             : parentError
@@ -1151,147 +1908,37 @@ function App() {
               `
             : st &&
               html`
-                <!-- Hero Card -->
-                <div class="rounded-3xl p-5 bg-gradient-to-br from-slate-900 to-blue-950 text-white shadow-md space-y-4">
-                  <div class="flex items-start justify-between gap-2">
-                    <div>
-                      <div class="text-xs text-blue-200 font-semibold">${st.group_name}</div>
-                      <div class="text-xl font-black mt-0.5">${st.name}</div>
-                    </div>
-                    ${stats.evaluated > 0 && stats.pct < 50
-                      ? html`<span class="px-2.5 py-1 rounded-full bg-rose-500/25 text-rose-200 text-[11px] font-extrabold">⚠️ Nazorat kerak</span>`
-                      : html`<span class="px-2.5 py-1 rounded-full bg-emerald-500/25 text-emerald-200 text-[11px] font-extrabold">☁️ Jonli</span>`}
-                  </div>
-
-                  <div class="grid grid-cols-2 gap-2">
-                    <div class="rounded-2xl bg-amber-400/20 border border-amber-300/25 p-3 text-center">
-                      <div class="text-2xl font-black text-amber-300">🪙 ${stats.coins ?? st.coins ?? INITIAL_COINS}</div>
-                      <div class="text-[11px] text-amber-100/90 mt-0.5">Jami coin</div>
-                    </div>
-                    <div class="rounded-2xl bg-white/10 p-3 text-center">
-                      <div class="text-2xl font-black text-amber-200">#${stats.coin_rank ?? stats.rank}</div>
-                      <div class="text-[11px] text-slate-300 mt-0.5">Coin reytingi (${stats.group_size} tadan)</div>
-                    </div>
-                    <div class="rounded-2xl bg-white/10 p-2.5 text-center">
-                      <div class="text-lg font-black text-emerald-300">${stats.pct}%</div>
-                      <div class="text-[11px] text-slate-300 mt-0.5">Bajarilish</div>
-                    </div>
-                    <div class="rounded-2xl bg-white/10 p-2.5 text-center">
-                      <div class="text-lg font-black text-sky-300">🔥 ${stats.streak}</div>
-                      <div class="text-[11px] text-slate-300 mt-0.5">Ketma-ket</div>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- Today's Status -->
-                <div class="tg-card rounded-2xl p-4 shadow-sm space-y-2">
-                  <div class="flex items-center justify-between">
-                    <span class="text-xs font-bold uppercase tracking-wider tg-hint">Bugungi holat</span>
-                    <span class="text-xs tg-hint">${formatUzDate(todayIso)}</span>
-                  </div>
-                  ${todayRec && STATUS_CONFIG[todayRec.status]
-                    ? html`
-                        <div class="flex items-center gap-3 pt-1">
-                          <div class="text-2xl">${STATUS_CONFIG[todayRec.status].emoji}</div>
-                          <div>
-                            <div class="font-extrabold text-base">${STATUS_CONFIG[todayRec.status].label}</div>
-                            ${todayRec.note &&
-                            html`<div class="text-xs tg-hint mt-0.5">💬 Izoh: "${todayRec.note}"</div>`}
-                          </div>
-                        </div>
-                      `
-                    : html`
-                        <div class="text-sm tg-hint py-1">
-                          Bugungi uy vazifasi hali tekshirilmagan.
-                        </div>
-                      `}
-                </div>
-
-                <!-- Summary Counts -->
-                <div class="grid grid-cols-4 gap-2 text-center text-xs">
-                  <div class="tg-card rounded-2xl py-2.5">
-                    <div class="font-black text-base text-emerald-600 dark:text-emerald-400">${stats.done}</div>
-                    <div class="tg-hint text-[11px]">✅ Bajardi</div>
-                  </div>
-                  <div class="tg-card rounded-2xl py-2.5">
-                    <div class="font-black text-base text-amber-600 dark:text-amber-400">${stats.partial}</div>
-                    <div class="tg-hint text-[11px]">⚠️ Chala</div>
-                  </div>
-                  <div class="tg-card rounded-2xl py-2.5">
-                    <div class="font-black text-base text-rose-600 dark:text-rose-400">${stats.missed}</div>
-                    <div class="tg-hint text-[11px]">❌ Yo'q</div>
-                  </div>
-                  <div class="tg-card rounded-2xl py-2.5">
-                    <div class="font-black text-base text-slate-500">${stats.absent}</div>
-                    <div class="tg-hint text-[11px]">➖ Kelmadi</div>
-                  </div>
-                </div>
-
-                <!-- Coin History -->
-                <div class="tg-card rounded-2xl p-4 shadow-sm space-y-2.5">
-                  <div class="flex items-center justify-between">
-                    <h2 class="text-[15px] font-extrabold m-0">🪙 Coin tarixi</h2>
-                    <span class="text-xs font-extrabold text-amber-600 dark:text-amber-400">
-                      ${stats.coins ?? st.coins ?? INITIAL_COINS} coin
-                    </span>
-                  </div>
-                  ${!parentData.coin_logs || parentData.coin_logs.length === 0
-                    ? html`<div class="py-4 text-center text-xs tg-hint">Hali coin o'zgarishlari yo'q (boshlang'ich: ${INITIAL_COINS} coin).</div>`
-                    : html`
-                        <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
-                          ${parentData.coin_logs.map((log) => {
-                            const isPlus = Number(log.delta) > 0;
-                            return html`
-                              <div key=${log.id} class="py-2 flex items-center justify-between gap-3">
-                                <div class="min-w-0">
-                                  <div class="text-sm font-bold truncate">
-                                    ${log.reason || (isPlus ? "Rag'batlantirish" : "Jarima")}
-                                  </div>
-                                  <div class="text-[11px] tg-hint">${formatUzDate(log.date)}</div>
-                                </div>
-                                <span
-                                  class=${`shrink-0 px-2.5 py-1 rounded-xl text-xs font-extrabold ${
-                                    isPlus
-                                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                      : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                                  }`}
-                                >
-                                  ${isPlus ? `+${log.delta}` : log.delta} 🪙
-                                </span>
-                              </div>
-                            `;
-                          })}
-                        </div>
-                      `}
-                </div>
-
-                <!-- Full History -->
-                <div class="tg-card rounded-2xl p-4 shadow-sm space-y-2.5">
-                  <h2 class="text-[15px] font-extrabold m-0">Uy vazifalari tarixi</h2>
-                  ${parentData.records.length === 0
-                    ? html`<div class="py-6 text-center text-sm tg-hint">Hali yozuvlar yo'q.</div>`
-                    : html`
-                        <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
-                          ${parentData.records.map((r) => {
-                            const cfg = STATUS_CONFIG[r.status] || { emoji: "⬜", label: "Belgilanmagan" };
-                            return html`
-                              <div key=${r.date} class="py-2.5 flex items-start justify-between gap-3">
-                                <div>
-                                  <div class="text-sm font-bold">${formatUzDate(r.date)}</div>
-                                  ${r.note &&
-                                  html`<div class="text-xs tg-hint mt-0.5">💬 ${r.note}</div>`}
-                                </div>
-                                <span class="shrink-0 px-2.5 py-1 rounded-xl tg-secondary text-xs font-bold">
-                                  ${cfg.emoji} ${cfg.label}
-                                </span>
-                              </div>
-                            `;
-                          })}
-                        </div>
-                      `}
-                </div>
+                ${parentTab === "home" && renderParentHomeTab()}
+                ${parentTab === "stats" && renderParentStatsTab()}
+                ${parentTab === "rating" && renderParentRatingTab()}
               `}
         </main>
+
+        ${st &&
+        !parentError &&
+        html`
+          <nav class="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[480px] z-30 tg-card border-t border-x-0 border-b-0 px-2 pt-1.5 pb-2.5 grid grid-cols-3">
+            ${parentNavTabs.map((t) => {
+              const active = parentTab === t.id;
+              return html`
+                <button
+                  key=${t.id}
+                  type="button"
+                  onClick=${() => {
+                    triggerHaptic("light");
+                    setParentTab(t.id);
+                  }}
+                  class=${`flex flex-col items-center justify-center gap-0.5 py-1 rounded-xl transition-colors ${
+                    active ? "text-blue-600 dark:text-blue-400" : "tg-hint"
+                  }`}
+                >
+                  <${TabIcon} name=${t.icon} />
+                  <span class="text-[11px] font-bold">${t.label}</span>
+                </button>
+              `;
+            })}
+          </nav>
+        `}
       </div>
     `;
   }
