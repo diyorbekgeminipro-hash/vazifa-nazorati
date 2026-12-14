@@ -364,6 +364,7 @@ DECLARE
   v_s_idx INTEGER := 0;
   v_group_ids TEXT[] := '{}';
   v_student_ids TEXT[] := '{}';
+  v_log_ids TEXT[] := '{}';
 BEGIN
   SELECT value INTO v_pin FROM public.vn_settings WHERE key = 'teacher_pin';
   IF v_pin IS NULL OR trim(p_pin) <> v_pin THEN
@@ -428,12 +429,13 @@ BEGIN
     END IF;
   END LOOP;
 
-  -- Upsert coin transaction logs
+  -- Upsert coin transaction logs & remove deleted logs
   FOR v_log IN SELECT * FROM jsonb_array_elements(COALESCE(p_coin_logs, '[]'::jsonb))
   LOOP
     IF (v_log->>'student_id') = ANY(v_student_ids)
        AND (v_log->>'group_id') = ANY(v_group_ids)
        AND COALESCE((v_log->>'delta')::integer, 0) IN (-15, -10, -5, 5, 10, 15) THEN
+      v_log_ids := array_append(v_log_ids, v_log->>'id');
       INSERT INTO public.vn_coin_logs (id, group_id, student_id, delta, reason, log_date, created_at)
       VALUES (
         v_log->>'id',
@@ -447,6 +449,8 @@ BEGIN
       ON CONFLICT (id) DO NOTHING;
     END IF;
   END LOOP;
+
+  DELETE FROM public.vn_coin_logs WHERE NOT (id = ANY(v_log_ids));
 
   RETURN jsonb_build_object('ok', true);
 END;

@@ -489,6 +489,51 @@ function App() {
     showToast(`${sign}${delta} 🪙 · ${targetSt.name} (${nextCoins} coin)`);
   }
 
+  function removeCoinLog(logId) {
+    const targetLog = (data.coinLogs || []).find((l) => l.id === logId);
+    if (!targetLog) return;
+
+    let studentName = "";
+    let updatedCoins = INITIAL_COINS;
+
+    triggerHaptic("light");
+    setData((prev) => {
+      const nextGroups = prev.groups.map((g) => {
+        if (g.id !== targetLog.group_id) return g;
+        return {
+          ...g,
+          students: g.students.map((st) => {
+            if (st.id !== targetLog.student_id) return st;
+            studentName = st.name;
+            const current = st.coins ?? INITIAL_COINS;
+            updatedCoins = Math.max(0, current - (Number(targetLog.delta) || 0));
+            return { ...st, coins: updatedCoins };
+          }),
+        };
+      });
+      return {
+        ...prev,
+        groups: nextGroups,
+        coinLogs: (prev.coinLogs || []).filter((l) => l.id !== logId),
+      };
+    });
+
+    const d = Number(targetLog.delta) || 0;
+    const sign = d > 0 ? "+" : "";
+    showToast(`Bekor qilindi: ${sign}${d} 🪙${studentName ? ` · ${studentName}` : ""}`);
+  }
+
+  function undoLastStudentCoin(studentId) {
+    const lastLog = (data.coinLogs || []).find(
+      (l) =>
+        l.student_id === studentId &&
+        l.log_date === selectedDate &&
+        (!activeGroupId || l.group_id === activeGroupId)
+    );
+    if (!lastLog) return;
+    removeCoinLog(lastLog.id);
+  }
+
   const dailyStats = useMemo(() => {
     const counts = { done: 0, partial: 0, missed: 0, absent: 0, unmarked: 0 };
     students.forEach((st) => {
@@ -1438,6 +1483,12 @@ function App() {
 
                 const coins = st.coins ?? INITIAL_COINS;
                 const todayCoinDelta = dayCoinDeltaByStudent[st.id] || 0;
+                const hasTodayCoinLog = (data.coinLogs || []).some(
+                  (l) =>
+                    l.student_id === st.id &&
+                    l.log_date === selectedDate &&
+                    (!activeGroupId || l.group_id === activeGroupId)
+                );
 
                 return html`
                   <div key=${st.id} class="tg-card rounded-2xl p-3.5 shadow-sm space-y-2.5">
@@ -1448,12 +1499,27 @@ function App() {
                         </span>
                         <span class="font-bold text-[15px] truncate">${st.name}</span>
                       </div>
-                      <div class="flex items-center gap-1.5 shrink-0">
+                      <div class="flex items-center gap-1 shrink-0">
                         ${rec.status &&
                         html`
                           <span class="text-xs font-bold">
                             ${STATUS_CONFIG[rec.status].emoji}
                           </span>
+                        `}
+                        ${hasTodayCoinLog &&
+                        html`
+                          <button
+                            type="button"
+                            onClick=${() => undoLastStudentCoin(st.id)}
+                            class="w-7 h-7 rounded-xl bg-rose-500/12 text-rose-600 dark:text-rose-400 flex items-center justify-center active:scale-90 transition-transform"
+                            title="Oxirgi coinni bekor qilish"
+                            aria-label="Oxirgi coinni bekor qilish"
+                          >
+                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                              <path d="M9 14 4 9l5-5" />
+                              <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+                            </svg>
+                          </button>
                         `}
                         <button
                           type="button"
@@ -2198,15 +2264,32 @@ function App() {
                                 <div class="text-xs font-bold truncate">${log.reason || (isPlus ? "Rag'batlantirish" : "Jarima")}</div>
                                 <div class="text-[10px] tg-hint">${formatUzDate(log.log_date)}</div>
                               </div>
-                              <span
-                                class=${`shrink-0 px-2 py-0.5 rounded-lg text-xs font-extrabold ${
-                                  isPlus
-                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                    : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                                }`}
-                              >
-                                ${isPlus ? `+${log.delta}` : log.delta} 🪙
-                              </span>
+                              <div class="flex items-center gap-1.5 shrink-0">
+                                <span
+                                  class=${`px-2 py-0.5 rounded-lg text-xs font-extrabold ${
+                                    isPlus
+                                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                      : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                  }`}
+                                >
+                                  ${isPlus ? `+${log.delta}` : log.delta} 🪙
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick=${() => removeCoinLog(log.id)}
+                                  class="w-7 h-7 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 flex items-center justify-center active:scale-90 transition-transform"
+                                  title="O'chirish va coinni qaytarish"
+                                  aria-label="O'chirish"
+                                >
+                                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                    <polyline points="3 6 5 6 21 6" />
+                                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                                    <path d="M10 11v6" />
+                                    <path d="M14 11v6" />
+                                    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                                  </svg>
+                                </button>
+                              </div>
                             </div>
                           `;
                         })}
