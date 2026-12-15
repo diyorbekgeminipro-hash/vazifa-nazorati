@@ -219,8 +219,8 @@ function App() {
   const [onlyUnfinishedReport, setOnlyUnfinishedReport] = useState(false);
   const [includeCoinsInReport, setIncludeCoinsInReport] = useState(true);
   const [statsMode, setStatsMode] = useState("coins"); // 'coins' | 'homework'
-  const [coinModalStudentId, setCoinModalStudentId] = useState(null);
-  const [coinReasonInput, setCoinReasonInput] = useState("");
+  const [studentProfileModal, setStudentProfileModal] = useState(null); // { studentId, groupId }
+  const [studentDraft, setStudentDraft] = useState(null);
   const [isDark, setIsDark] = useState(false);
   const [toast, setToast] = useState("");
 
@@ -588,98 +588,269 @@ function App() {
     return map;
   }, [data.coinLogs, selectedDate, activeGroupId]);
 
-  function adjustStudentCoins(studentId, delta, customReason = "") {
-    if (!activeGroupId) return;
-    if (![-15, -10, -5, 5, 10, 15].includes(delta)) return;
-    const targetSt = students.find((s) => s.id === studentId);
-    if (!targetSt) return;
+  function computeStudentDraftOutcome(prevData, groupId, dateIso, draft) {
+    const targetGroup = (prevData.groups || []).find((g) => g.id === groupId);
+    const targetSt = targetGroup?.students?.find((s) => s.id === draft.studentId) || null;
+    const savedCoins = targetSt ? (targetSt.coins ?? INITIAL_COINS) : INITIAL_COINS;
 
-    const currentCoins = targetSt.coins ?? INITIAL_COINS;
-    const nextCoins = Math.max(0, currentCoins + delta);
-    const actualDiff = nextCoins - currentCoins;
-    if (actualDiff === 0 && delta < 0) {
+    let nextGroups = prevData.groups || [];
+    let nextCoinLogs = prevData.coinLogs || [];
+
+    // 1. Apply any staged deletions of existing saved coin logs
+    if (draft.deletedLogIds && draft.deletedLogIds.length > 0) {
+      draft.deletedLogIds.forEach((logId) => {
+        const targetLog = nextCoinLogs.find((l) => l.id === logId);
+        if (!targetLog) return;
+        nextGroups = nextGroups.map((g) => {
+          if (g.id !== targetLog.group_id) return g;
+          return {
+            ...g,
+            students: g.students.map((st) => {
+              if (st.id !== targetLog.student_id) return st;
+              const current = st.coins ?? INITIAL_COINS;
+              return {
+                ...st,
+                coins: Math.max(0, current - (Number(targetLog.delta) || 0)),
+              };
+            }),
+          };
+        });
+        nextCoinLogs = nextCoinLogs.filter((l) => l.id !== logId);
+      });
+    }
+
+    // 2. Apply automatic homework status coin if status changed
+    if (draft.status !== draft.initialStatus) {
+      const coinRes = applyAutoStatusCoin(
+        nextGroups,
+        nextCoinLogs,
+        groupId,
+        dateIso,
+        draft.studentId,
+        draft.status
+      );
+      nextGroups = coinRes.groups;
+      nextCoinLogs = coinRes.coinLogs;
+    }
+
+    // 3. Apply staged manual coin operations (+/-)
+    if (draft.pendingCoinOps && draft.pendingCoinOps.length > 0) {
+      draft.pendingCoinOps.forEach((op) => {
+        nextGroups = nextGroups.map((g) => {
+          if (g.id !== groupId) return g;
+          return {
+            ...g,
+            students: g.students.map((st) => {
+              if (st.id !== draft.studentId) return st;
+              const current = st.coins ?? INITIAL_COINS;
+              return { ...st, coins: Math.max(0, current + (Number(op.delta) || 0)) };
+            }),
+          };
+        });
+        nextCoinLogs = [
+          {
+            id: op.id,
+            group_id: groupId,
+            student_id: draft.studentId,
+            delta: op.delta,
+            reason: op.reason,
+            log_date: dateIso,
+            created_at: op.created_at,
+          },
+          ...nextCoinLogs,
+        ].slice(0, 500);
+      });
+    }
+
+    // 4. Update homework status & note for the date
+    const recKey = getRecordKey(groupId, dateIso);
+    const prevDay = prevData.records[recKey] || {};
+    const existingRec = prevDay[draft.studentId] || { status: null, note: "" };
+    const nextRecords = {
+      ...prevData.records,
+      [recKey]: {
+        ...prevDay,
+        [draft.studentId]: {
+          ...existingRec,
+          status: draft.status,
+          note: draft.note,
+        },
+      },
+    };
+
+    const nextGroup = nextGroups.find((g) => g.id === groupId);
+    const nextSt = nextGroup?.students?.find((s) => s.id === draft.studentId) || null;
+    const projectedCoins = nextSt ? (nextSt.coins ?? INITIAL_COINS) : savedCoins;
+
+    const hasChanges =
+      draft.status !== draft.initialStatus ||
+      draft.note !== draft.initialNote ||
+      (draft.pendingCoinOps && draft.pendingCoinOps.length > 0) ||
+      (draft.deletedLogIds && draft.deletedLogIds.length > 0);
+
+    return {
+      nextState: {
+        ...prevData,
+        groups: nextGroups,
+        coinLogs: nextCoinLogs,
+        records: nextRecords,
+      },
+      savedCoins,
+      projectedCoins,
+      netCoinDelta: projectedCoins - savedCoins,
+      hasChanges,
+    };
+  }
+
+  function openStudentProfileModal(studentId, groupIdOverride = null) {
+    const targetGroupId = groupIdOverride || activeGroupId;
+    if (!targetGroupId) return;
+    const targetGroup = data.groups.find((g) => g.id === targetGroupId);
+    const st = targetGroup?.students?.find((s) => s.id === studentId);
+    if (!st) return;
+
+    triggerHaptic("light");
+    const rec = getDayRecords(data, targetGroupId, selectedDate)[studentId] || {
+      status: null,
+      note: "",
+    };
+    setStudentProfileModal({ studentId, groupId: targetGroupId });
+    setStudentDraft({
+      studentId,
+      initialStatus: rec.status || null,
+      status: rec.status || null,
+      initialNote: rec.note || "",
+      note: rec.note || "",
+      pendingCoinOps: [],
+      deletedLogIds: [],
+      coinReasonInput: "",
+    });
+  }
+
+  function closeStudentProfileModal(force = false) {
+    if (!force && studentProfileModal && studentDraft) {
+      const { hasChanges } = computeStudentDraftOutcome(
+        data,
+        studentProfileModal.groupId,
+        selectedDate,
+        studentDraft
+      );
+      if (
+        hasChanges &&
+        !window.confirm("Saqlanmagan o'zgarishlar bor. Saqlamasdan yopasizmi?")
+      ) {
+        return;
+      }
+    }
+    triggerHaptic("light");
+    setStudentProfileModal(null);
+    setStudentDraft(null);
+  }
+
+  function handleDraftToggleStatus(statusKey) {
+    triggerHaptic("light");
+    setStudentDraft((prev) => {
+      if (!prev) return prev;
+      return {
+        ...prev,
+        status: prev.status === statusKey ? null : statusKey,
+      };
+    });
+  }
+
+  function handleDraftAddCoin(delta) {
+    if (!studentProfileModal || !studentDraft) return;
+    if (![-15, -10, -5, 5, 10, 15].includes(delta)) return;
+
+    const preview = computeStudentDraftOutcome(
+      data,
+      studentProfileModal.groupId,
+      selectedDate,
+      studentDraft
+    );
+    if (delta < 0 && preview.projectedCoins <= 0) {
       triggerHaptic("light");
-      showToast(`${targetSt.name} — coin allaqachon 0`);
+      showToast("Coin allaqachon 0");
       return;
     }
 
     triggerHaptic(delta > 0 ? "light" : "medium");
     const reasonText =
-      customReason.trim() ||
+      (studentDraft.coinReasonInput || "").trim() ||
       (delta > 0 ? "Rag'batlantirish" : "Jarima");
 
-    const newLog = {
+    const op = {
       id: createId("coin"),
-      group_id: activeGroupId,
-      student_id: studentId,
       delta,
       reason: reasonText,
-      log_date: selectedDate,
       created_at: new Date().toISOString(),
     };
 
-    setData((prev) => ({
-      ...prev,
-      groups: prev.groups.map((g) =>
-        g.id === activeGroupId
-          ? {
-              ...g,
-              students: g.students.map((st) =>
-                st.id === studentId ? { ...st, coins: nextCoins } : st
-              ),
-            }
-          : g
-      ),
-      coinLogs: [newLog, ...(prev.coinLogs || [])].slice(0, 500),
-    }));
-
-    const sign = delta > 0 ? "+" : "";
-    showToast(`${sign}${delta} 🪙 · ${targetSt.name} (${nextCoins} coin)`);
+    setStudentDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            pendingCoinOps: [...prev.pendingCoinOps, op],
+            coinReasonInput: "",
+          }
+        : prev
+    );
   }
 
-  function removeCoinLog(logId) {
-    const targetLog = (data.coinLogs || []).find((l) => l.id === logId);
-    if (!targetLog) return;
-
-    let studentName = "";
-    let updatedCoins = INITIAL_COINS;
-
+  function handleDraftRemovePendingCoin(opId) {
     triggerHaptic("light");
-    setData((prev) => {
-      const nextGroups = prev.groups.map((g) => {
-        if (g.id !== targetLog.group_id) return g;
-        return {
-          ...g,
-          students: g.students.map((st) => {
-            if (st.id !== targetLog.student_id) return st;
-            studentName = st.name;
-            const current = st.coins ?? INITIAL_COINS;
-            updatedCoins = Math.max(0, current - (Number(targetLog.delta) || 0));
-            return { ...st, coins: updatedCoins };
-          }),
-        };
-      });
+    setStudentDraft((prev) =>
+      prev
+        ? {
+            ...prev,
+            pendingCoinOps: prev.pendingCoinOps.filter((op) => op.id !== opId),
+          }
+        : prev
+    );
+  }
+
+  function handleDraftToggleDeleteLog(logId) {
+    triggerHaptic("light");
+    setStudentDraft((prev) => {
+      if (!prev) return prev;
+      const exists = prev.deletedLogIds.includes(logId);
       return {
         ...prev,
-        groups: nextGroups,
-        coinLogs: (prev.coinLogs || []).filter((l) => l.id !== logId),
+        deletedLogIds: exists
+          ? prev.deletedLogIds.filter((id) => id !== logId)
+          : [...prev.deletedLogIds, logId],
       };
     });
-
-    const d = Number(targetLog.delta) || 0;
-    const sign = d > 0 ? "+" : "";
-    showToast(`Bekor qilindi: ${sign}${d} 🪙${studentName ? ` · ${studentName}` : ""}`);
   }
 
-  function undoLastStudentCoin(studentId) {
-    const lastLog = (data.coinLogs || []).find(
-      (l) =>
-        l.student_id === studentId &&
-        l.log_date === selectedDate &&
-        (!activeGroupId || l.group_id === activeGroupId)
-    );
-    if (!lastLog) return;
-    removeCoinLog(lastLog.id);
+  function handleSaveStudentProfile() {
+    if (!studentProfileModal || !studentDraft) return;
+    const { groupId, studentId } = studentProfileModal;
+    const outcome = computeStudentDraftOutcome(data, groupId, selectedDate, studentDraft);
+
+    if (!outcome.hasChanges) {
+      setStudentProfileModal(null);
+      setStudentDraft(null);
+      return;
+    }
+
+    const targetGroup = data.groups.find((g) => g.id === groupId);
+    const targetSt = targetGroup?.students?.find((s) => s.id === studentId);
+
+    triggerHaptic("medium");
+    setData((prev) => {
+      const res = computeStudentDraftOutcome(prev, groupId, selectedDate, studentDraft);
+      return res.nextState;
+    });
+
+    setStudentProfileModal(null);
+    setStudentDraft(null);
+
+    const deltaPart =
+      outcome.netCoinDelta !== 0
+        ? ` (${outcome.netCoinDelta > 0 ? `+${outcome.netCoinDelta}` : outcome.netCoinDelta} 🪙)`
+        : "";
+    showToast(`✅ Saqlandi · ${targetSt ? targetSt.name : "O'quvchi"}${deltaPart}`);
   }
 
   const dailyStats = useMemo(() => {
@@ -757,71 +928,15 @@ function App() {
     return { groups: nextGroups, coinLogs: nextLogs, nextDelta, netDiff, updatedCoins };
   }
 
-  function setStudentStatus(studentId, statusKey) {
-    if (!activeGroupId) return;
-    triggerHaptic("light");
-    const recKey = getRecordKey(activeGroupId, selectedDate);
-    const targetSt = students.find((s) => s.id === studentId);
-    const prevRec = (data.records[recKey] || {})[studentId] || { status: null, note: "" };
-    const nextStatus = prevRec.status === statusKey ? null : statusKey;
-
-    setData((prev) => {
-      const prevDay = prev.records[recKey] || {};
-      const existing = prevDay[studentId] || { status: null, note: "" };
-      const computedNext = existing.status === statusKey ? null : statusKey;
-      const coinRes = applyAutoStatusCoin(
-        prev.groups,
-        prev.coinLogs,
-        activeGroupId,
-        selectedDate,
-        studentId,
-        computedNext
-      );
-
-      return {
-        ...prev,
-        groups: coinRes.groups,
-        coinLogs: coinRes.coinLogs,
-        records: {
-          ...prev.records,
-          [recKey]: {
-            ...prevDay,
-            [studentId]: { ...existing, status: computedNext },
-          },
-        },
-      };
-    });
-
-    const autoCfg = nextStatus ? STATUS_AUTO_COINS[nextStatus] : null;
-    if (targetSt && autoCfg && autoCfg.delta !== 0) {
-      const sign = autoCfg.delta > 0 ? "+" : "";
-      showToast(`${sign}${autoCfg.delta} 🪙 · ${targetSt.name}`);
-    } else if (targetSt && prevRec.status && STATUS_AUTO_COINS[prevRec.status]?.delta) {
-      showToast(`↩️ Coin qaytarildi · ${targetSt.name}`);
-    }
-  }
-
-  function setStudentNote(studentId, noteText) {
-    if (!activeGroupId) return;
-    const recKey = getRecordKey(activeGroupId, selectedDate);
-    setData((prev) => {
-      const prevDay = prev.records[recKey] || {};
-      const existing = prevDay[studentId] || { status: null, note: "" };
-      return {
-        ...prev,
-        records: {
-          ...prev.records,
-          [recKey]: {
-            ...prevDay,
-            [studentId]: { ...existing, note: noteText },
-          },
-        },
-      };
-    });
-  }
-
   function markAllDone() {
     if (!activeGroupId || students.length === 0) return;
+    if (
+      !window.confirm(
+        `Guruhdagi barcha ${students.length} ta o'quvchini ✅ Bajardi (+5 🪙) deb belgilaysizmi?`
+      )
+    ) {
+      return;
+    }
     triggerHaptic("medium");
     const recKey = getRecordKey(activeGroupId, selectedDate);
     setData((prev) => {
@@ -2327,7 +2442,7 @@ function App() {
           )}
         </div>
 
-        <div class="space-y-2.5">
+        <div class="space-y-2">
           ${filteredStudents.length === 0
             ? html`
                 <div class="tg-card rounded-2xl p-8 text-center text-sm tg-hint">
@@ -2336,190 +2451,74 @@ function App() {
               `
             : filteredStudents.map((st, idx) => {
                 const rec = dayRecords[st.id] || { status: null, note: "" };
-                const statusButtons = [
-                  {
-                    key: "done",
-                    label: "Bajardi",
-                    emoji: "✅",
-                    activeCls: "bg-emerald-500 text-white border-emerald-500 shadow-sm",
-                    idleCls: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-transparent",
-                  },
-                  {
-                    key: "partial",
-                    label: "Chala",
-                    emoji: "⚠️",
-                    activeCls: "bg-amber-500 text-white border-amber-500 shadow-sm",
-                    idleCls: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-transparent",
-                  },
-                  {
-                    key: "missed",
-                    label: "Bajarmadi",
-                    emoji: "❌",
-                    activeCls: "bg-rose-500 text-white border-rose-500 shadow-sm",
-                    idleCls: "bg-rose-500/10 text-rose-700 dark:text-rose-300 border-transparent",
-                  },
-                  {
-                    key: "absent",
-                    label: "Kelmadi",
-                    emoji: "➖",
-                    activeCls: "bg-slate-600 text-white border-slate-600 shadow-sm",
-                    idleCls: "bg-slate-500/10 text-slate-600 dark:text-slate-300 border-transparent",
-                  },
-                ];
-
                 const coins = st.coins ?? INITIAL_COINS;
                 const todayCoinDelta = dayCoinDeltaByStudent[st.id] || 0;
-                const hasTodayCoinLog = (data.coinLogs || []).some(
-                  (l) =>
-                    l.student_id === st.id &&
-                    l.log_date === selectedDate &&
-                    (!activeGroupId || l.group_id === activeGroupId)
-                );
+                const statusCfg = rec.status ? STATUS_CONFIG[rec.status] : null;
+                const statusBadgeCls =
+                  rec.status === "done"
+                    ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                    : rec.status === "partial"
+                    ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                    : rec.status === "missed"
+                    ? "bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                    : rec.status === "absent"
+                    ? "bg-slate-500/12 text-slate-600 dark:text-slate-300"
+                    : "tg-secondary tg-hint";
 
                 return html`
-                  <div key=${st.id} class="tg-card rounded-2xl p-3.5 shadow-sm space-y-2.5">
-                    <div class="flex items-center justify-between gap-2">
-                      <div class="flex items-center gap-2 min-w-0">
-                        <span class="w-6 h-6 rounded-lg tg-secondary tg-hint text-xs font-bold flex items-center justify-center shrink-0">
-                          ${idx + 1}
-                        </span>
-                        <span class="font-bold text-[15px] truncate">${st.name}</span>
-                      </div>
-                      <div class="flex items-center gap-1 shrink-0">
-                        ${rec.status &&
-                        html`
-                          <span class="text-xs font-bold">
-                            ${STATUS_CONFIG[rec.status].emoji}
+                  <button
+                    key=${st.id}
+                    type="button"
+                    onClick=${() => openStudentProfileModal(st.id)}
+                    class="w-full text-left tg-card rounded-2xl px-3.5 py-3 shadow-sm flex items-center justify-between gap-2.5 active:scale-[0.985] transition-transform"
+                  >
+                    <div class="flex items-center gap-2.5 min-w-0">
+                      <span class="w-7 h-7 rounded-xl tg-secondary tg-hint text-xs font-extrabold flex items-center justify-center shrink-0">
+                        ${idx + 1}
+                      </span>
+                      <div class="min-w-0">
+                        <div class="font-bold text-[15px] leading-snug truncate">${st.name}</div>
+                        <div class="flex items-center gap-1.5 mt-1">
+                          <span class=${`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-bold ${statusBadgeCls}`}>
+                            ${statusCfg ? `${statusCfg.emoji} ${statusCfg.label}` : "Belgilanmagan"}
                           </span>
-                        `}
-                        ${hasTodayCoinLog &&
-                        html`
-                          <button
-                            type="button"
-                            onClick=${() => undoLastStudentCoin(st.id)}
-                            class="w-7 h-7 rounded-xl bg-rose-500/12 text-rose-600 dark:text-rose-400 flex items-center justify-center active:scale-90 transition-transform"
-                            title="Oxirgi coinni bekor qilish"
-                            aria-label="Oxirgi coinni bekor qilish"
-                          >
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
-                              <path d="M9 14 4 9l5-5" />
-                              <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
-                            </svg>
-                          </button>
-                        `}
-                        <button
-                          type="button"
-                          onClick=${() => {
-                            triggerHaptic("light");
-                            setCoinReasonInput("");
-                            setCoinModalStudentId(st.id);
-                          }}
-                          class="px-2.5 py-1 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-extrabold flex items-center gap-1 active:scale-95 transition-transform"
-                          title="Coin tarixi va izoh bilan berish"
-                        >
-                          <span>🪙 ${coins}</span>
-                          ${todayCoinDelta !== 0 &&
-                          html`
-                            <span
-                              class=${`text-[10px] font-black ${
-                                todayCoinDelta > 0
-                                  ? "text-emerald-600 dark:text-emerald-400"
-                                  : "text-rose-600 dark:text-rose-400"
-                              }`}
-                            >
-                              (${todayCoinDelta > 0 ? `+${todayCoinDelta}` : todayCoinDelta})
-                            </span>
-                          `}
-                        </button>
+                          ${rec.note &&
+                          html`<span class="text-[11px] tg-hint truncate max-w-[120px]">💬 ${rec.note}</span>`}
+                        </div>
                       </div>
                     </div>
 
-                    <div class="grid grid-cols-4 gap-1.5">
-                      ${statusButtons.map((btn) => {
-                        const isActive = rec.status === btn.key;
-                        const autoDelta = STATUS_AUTO_COINS[btn.key]?.delta || 0;
-                        return html`
-                          <button
-                            key=${btn.key}
-                            type="button"
-                            onClick=${() => setStudentStatus(st.id, btn.key)}
-                            class=${`py-2 px-1 rounded-xl border text-[11px] font-bold flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-all ${
-                              isActive ? btn.activeCls : btn.idleCls
+                    <div class="flex items-center gap-1.5 shrink-0">
+                      <span class="px-2.5 py-1.5 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 text-xs font-extrabold flex items-center gap-1">
+                        <span>🪙 ${coins}</span>
+                        ${todayCoinDelta !== 0 &&
+                        html`
+                          <span
+                            class=${`text-[10px] font-black ${
+                              todayCoinDelta > 0
+                                ? "text-emerald-600 dark:text-emerald-400"
+                                : "text-rose-600 dark:text-rose-400"
                             }`}
                           >
-                            <span class="text-sm leading-none">${btn.emoji}</span>
-                            <span>${btn.label}</span>
-                            ${autoDelta !== 0 &&
-                            html`
-                              <span class="text-[9px] font-extrabold opacity-80">
-                                ${autoDelta > 0 ? `+${autoDelta}` : autoDelta} 🪙
-                              </span>
-                            `}
-                          </button>
-                        `;
-                      })}
+                            (${todayCoinDelta > 0 ? `+${todayCoinDelta}` : todayCoinDelta})
+                          </span>
+                        `}
+                      </span>
+                      <svg
+                        width="16"
+                        height="16"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2.4"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        class="tg-hint opacity-60 shrink-0"
+                      >
+                        <polyline points="9 18 15 12 9 6" />
+                      </svg>
                     </div>
-
-                    <!-- Quick Coin Buttons (+5, +10, +15 / -5, -10, -15) -->
-                    <div class="grid grid-cols-6 gap-1">
-                      ${COIN_PLUS_DELTAS.map(
-                        (d) => html`
-                          <button
-                            key=${d}
-                            type="button"
-                            onClick=${() => adjustStudentCoins(st.id, d)}
-                            class="py-1.5 rounded-xl bg-emerald-500/12 hover:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs font-extrabold active:scale-95 transition-transform"
-                          >
-                            +${d}
-                          </button>
-                        `
-                      )}
-                      ${COIN_MINUS_DELTAS.map(
-                        (d) => html`
-                          <button
-                            key=${d}
-                            type="button"
-                            onClick=${() => adjustStudentCoins(st.id, d)}
-                            disabled=${coins <= 0}
-                            class="py-1.5 rounded-xl bg-rose-500/12 hover:bg-rose-500/20 text-rose-700 dark:text-rose-300 text-xs font-extrabold active:scale-95 transition-transform disabled:opacity-40"
-                          >
-                            ${d}
-                          </button>
-                        `
-                      )}
-                    </div>
-
-                    <div class="space-y-1.5 pt-0.5">
-                      <input
-                        type="text"
-                        value=${rec.note || ""}
-                        onInput=${(e) => setStudentNote(st.id, e.target.value)}
-                        placeholder="Izoh yozish..."
-                        class="w-full tg-secondary tg-text text-xs px-3 py-2 rounded-xl outline-none focus:ring-2 focus:ring-blue-500/30"
-                      />
-                      <div class="flex flex-wrap gap-1.5">
-                        ${QUICK_NOTES.map(
-                          (qNote) => html`
-                            <button
-                              key=${qNote}
-                              type="button"
-                              onClick=${() => {
-                                triggerHaptic("light");
-                                setStudentNote(st.id, rec.note === qNote ? "" : qNote);
-                              }}
-                              class=${`text-[11px] px-2.5 py-1 rounded-full font-medium transition-colors ${
-                                rec.note === qNote
-                                  ? "bg-blue-600 text-white"
-                                  : "tg-secondary tg-hint hover:opacity-80"
-                              }`}
-                            >
-                              ${qNote}
-                            </button>
-                          `
-                        )}
-                      </div>
-                    </div>
-                  </div>
+                  </button>
                 `;
               })}
         </div>
@@ -3155,130 +3154,352 @@ function App() {
         </div>
       `}
 
-      ${coinModalStudentId &&
+      ${studentProfileModal &&
+      studentDraft &&
       (() => {
-        const modalSt = students.find((s) => s.id === coinModalStudentId);
-        if (!modalSt) return null;
+        const modalGroup = data.groups.find((g) => g.id === studentProfileModal.groupId);
+        const modalSt = modalGroup?.students?.find((s) => s.id === studentProfileModal.studentId);
+        if (!modalSt || !modalGroup) return null;
+
+        const outcome = computeStudentDraftOutcome(
+          data,
+          studentProfileModal.groupId,
+          selectedDate,
+          studentDraft
+        );
         const stLogs = (data.coinLogs || [])
           .filter((l) => l.student_id === modalSt.id)
           .slice(0, 15);
-        const modalCoins = modalSt.coins ?? INITIAL_COINS;
+
+        const statusButtons = [
+          {
+            key: "done",
+            label: "Bajardi",
+            emoji: "✅",
+            activeCls: "bg-emerald-500 text-white border-emerald-500 shadow-sm",
+            idleCls: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border-transparent",
+          },
+          {
+            key: "partial",
+            label: "Chala",
+            emoji: "⚠️",
+            activeCls: "bg-amber-500 text-white border-amber-500 shadow-sm",
+            idleCls: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-transparent",
+          },
+          {
+            key: "missed",
+            label: "Bajarmadi",
+            emoji: "❌",
+            activeCls: "bg-rose-500 text-white border-rose-500 shadow-sm",
+            idleCls: "bg-rose-500/10 text-rose-700 dark:text-rose-300 border-transparent",
+          },
+          {
+            key: "absent",
+            label: "Kelmadi",
+            emoji: "➖",
+            activeCls: "bg-slate-600 text-white border-slate-600 shadow-sm",
+            idleCls: "bg-slate-500/10 text-slate-600 dark:text-slate-300 border-transparent",
+          },
+        ];
 
         return html`
           <div
-            class="fixed inset-0 z-50 bg-black/50 flex items-end justify-center"
-            onClick=${(e) => e.target === e.currentTarget && setCoinModalStudentId(null)}
+            class="fixed inset-0 z-50 bg-black/55 flex items-end justify-center"
+            onClick=${(e) => e.target === e.currentTarget && closeStudentProfileModal(false)}
           >
-            <div class="w-full max-w-[480px] tg-card rounded-t-3xl p-5 space-y-4 max-h-[82vh] overflow-y-auto animate-fade-up">
-              <div class="flex items-center justify-between gap-2">
+            <div class="w-full max-w-[480px] tg-card rounded-t-3xl max-h-[90vh] flex flex-col animate-fade-up overflow-hidden">
+              <!-- Modal Header -->
+              <div class="px-5 pt-4 pb-3 border-b border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between gap-2 shrink-0">
                 <div class="min-w-0">
-                  <div class="text-xs tg-hint font-semibold">Coin boshqaruvi</div>
+                  <div class="text-[11px] tg-hint font-semibold truncate">
+                    ${modalGroup.name} · ${formatUzDate(selectedDate)}
+                  </div>
                   <h3 class="text-base font-extrabold m-0 truncate">${modalSt.name}</h3>
                 </div>
                 <div class="flex items-center gap-2 shrink-0">
-                  <span class="px-3 py-1 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 text-sm font-black">
-                    🪙 ${modalCoins}
+                  <span class="px-3 py-1 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 text-sm font-black flex items-center gap-1">
+                    <span>🪙 ${outcome.projectedCoins}</span>
+                    ${outcome.netCoinDelta !== 0 &&
+                    html`
+                      <span
+                        class=${`text-xs font-extrabold ${
+                          outcome.netCoinDelta > 0
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-rose-600 dark:text-rose-400"
+                        }`}
+                      >
+                        (${outcome.netCoinDelta > 0 ? `+${outcome.netCoinDelta}` : outcome.netCoinDelta})
+                      </span>
+                    `}
                   </span>
                   <button
                     type="button"
-                    onClick=${() => setCoinModalStudentId(null)}
-                    class="tg-hint font-bold px-1"
+                    onClick=${() => closeStudentProfileModal(false)}
+                    class="w-8 h-8 rounded-xl tg-secondary tg-hint font-bold flex items-center justify-center active:scale-95"
+                    aria-label="Yopish"
                   >
                     ✕
                   </button>
                 </div>
               </div>
 
-              <div class="space-y-2">
-                <input
-                  type="text"
-                  value=${coinReasonInput}
-                  onInput=${(e) => setCoinReasonInput(e.target.value)}
-                  placeholder="Sabab yozing (ixtiyoriy, masalan: Darsda faol)..."
-                  class="w-full tg-secondary tg-text text-xs px-3.5 py-2.5 rounded-xl outline-none focus:ring-2 focus:ring-amber-500/40"
-                />
-                <div class="grid grid-cols-3 gap-1.5">
-                  ${COIN_PLUS_DELTAS.map(
-                    (d) => html`
+              <!-- Scrollable Modal Body -->
+              <div class="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+                <!-- 1. Homework Status -->
+                <div class="space-y-2">
+                  <div class="flex items-center justify-between">
+                    <span class="text-xs font-bold uppercase tracking-wider tg-hint">Uy vazifasi holati</span>
+                    ${studentDraft.status &&
+                    html`
                       <button
-                        key=${d}
                         type="button"
-                        onClick=${() => {
-                          adjustStudentCoins(modalSt.id, d, coinReasonInput);
-                          setCoinReasonInput("");
-                        }}
-                        class="py-2.5 rounded-xl bg-emerald-500 text-white text-sm font-extrabold active:scale-95 transition-transform shadow-sm"
+                        onClick=${() => handleDraftToggleStatus(studentDraft.status)}
+                        class="text-[11px] font-bold text-rose-500"
                       >
-                        +${d} 🪙
+                        Tozalash
                       </button>
-                    `
-                  )}
+                    `}
+                  </div>
+                  <div class="grid grid-cols-4 gap-1.5">
+                    ${statusButtons.map((btn) => {
+                      const isActive = studentDraft.status === btn.key;
+                      const autoDelta = STATUS_AUTO_COINS[btn.key]?.delta || 0;
+                      return html`
+                        <button
+                          key=${btn.key}
+                          type="button"
+                          onClick=${() => handleDraftToggleStatus(btn.key)}
+                          class=${`py-2.5 px-1 rounded-xl border text-[11px] font-bold flex flex-col items-center justify-center gap-0.5 active:scale-95 transition-all ${
+                            isActive ? btn.activeCls : btn.idleCls
+                          }`}
+                        >
+                          <span class="text-base leading-none">${btn.emoji}</span>
+                          <span>${btn.label}</span>
+                          ${autoDelta !== 0 &&
+                          html`
+                            <span class="text-[9px] font-extrabold opacity-85">
+                              ${autoDelta > 0 ? `+${autoDelta}` : autoDelta} 🪙
+                            </span>
+                          `}
+                        </button>
+                      `;
+                    })}
+                  </div>
                 </div>
-                <div class="grid grid-cols-3 gap-1.5">
-                  ${COIN_MINUS_DELTAS.map(
-                    (d) => html`
-                      <button
-                        key=${d}
-                        type="button"
-                        disabled=${modalCoins <= 0}
-                        onClick=${() => {
-                          adjustStudentCoins(modalSt.id, d, coinReasonInput);
-                          setCoinReasonInput("");
-                        }}
-                        class="py-2.5 rounded-xl bg-rose-500 text-white text-sm font-extrabold active:scale-95 transition-transform shadow-sm disabled:opacity-40"
-                      >
-                        ${d} 🪙
-                      </button>
-                    `
-                  )}
-                </div>
-              </div>
 
-              <div class="space-y-2">
-                <div class="text-xs font-bold uppercase tracking-wider tg-hint">Oxirgi coin tarixi</div>
-                ${stLogs.length === 0
-                  ? html`<div class="py-3 text-center text-xs tg-hint">Hali coin o'zgarishlari yo'q.</div>`
-                  : html`
-                      <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
-                        ${stLogs.map((log) => {
-                          const isPlus = Number(log.delta) > 0;
+                <!-- 2. Extra Coins (+/-) -->
+                <div class="space-y-2">
+                  <div class="text-xs font-bold uppercase tracking-wider tg-hint">Coin qo'shish / ayirish</div>
+                  <input
+                    type="text"
+                    value=${studentDraft.coinReasonInput}
+                    onInput=${(e) =>
+                      setStudentDraft((prev) =>
+                        prev ? { ...prev, coinReasonInput: e.target.value } : prev
+                      )
+                    }
+                    placeholder="Sabab yozing (ixtiyoriy, masalan: Darsda faol)..."
+                    class="w-full tg-secondary tg-text text-xs px-3.5 py-2.5 rounded-xl outline-none focus:ring-2 focus:ring-amber-500/40"
+                  />
+                  <div class="grid grid-cols-3 gap-1.5">
+                    ${COIN_PLUS_DELTAS.map(
+                      (d) => html`
+                        <button
+                          key=${d}
+                          type="button"
+                          onClick=${() => handleDraftAddCoin(d)}
+                          class="py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-sm font-extrabold active:scale-95 transition-transform"
+                        >
+                          +${d} 🪙
+                        </button>
+                      `
+                    )}
+                  </div>
+                  <div class="grid grid-cols-3 gap-1.5">
+                    ${COIN_MINUS_DELTAS.map(
+                      (d) => html`
+                        <button
+                          key=${d}
+                          type="button"
+                          disabled=${outcome.projectedCoins <= 0}
+                          onClick=${() => handleDraftAddCoin(d)}
+                          class="py-2.5 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 text-rose-700 dark:text-rose-300 text-sm font-extrabold active:scale-95 transition-transform disabled:opacity-40"
+                        >
+                          ${d} 🪙
+                        </button>
+                      `
+                    )}
+                  </div>
+
+                  ${studentDraft.pendingCoinOps.length > 0 &&
+                  html`
+                    <div class="rounded-2xl tg-secondary p-2.5 space-y-1.5">
+                      <div class="text-[11px] font-bold tg-hint">Saqlashga tayyor coinlar:</div>
+                      <div class="flex flex-wrap gap-1.5">
+                        ${studentDraft.pendingCoinOps.map((op) => {
+                          const isPlus = op.delta > 0;
                           return html`
-                            <div key=${log.id} class="py-2 flex items-center justify-between gap-2">
-                              <div class="min-w-0">
-                                <div class="text-xs font-bold truncate">${log.reason || (isPlus ? "Rag'batlantirish" : "Jarima")}</div>
-                                <div class="text-[10px] tg-hint">${formatUzDate(log.log_date)}</div>
-                              </div>
-                              <div class="flex items-center gap-1.5 shrink-0">
-                                <span
-                                  class=${`px-2 py-0.5 rounded-lg text-xs font-extrabold ${
-                                    isPlus
-                                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                      : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
-                                  }`}
-                                >
-                                  ${isPlus ? `+${log.delta}` : log.delta} 🪙
-                                </span>
-                                <button
-                                  type="button"
-                                  onClick=${() => removeCoinLog(log.id)}
-                                  class="w-7 h-7 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400 flex items-center justify-center active:scale-90 transition-transform"
-                                  title="O'chirish va coinni qaytarish"
-                                  aria-label="O'chirish"
-                                >
-                                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                                    <polyline points="3 6 5 6 21 6" />
-                                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                                    <path d="M10 11v6" />
-                                    <path d="M14 11v6" />
-                                    <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
-                                  </svg>
-                                </button>
-                              </div>
-                            </div>
+                            <span
+                              key=${op.id}
+                              class=${`inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 rounded-xl text-xs font-extrabold ${
+                                isPlus
+                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                  : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                              }`}
+                            >
+                              <span>${isPlus ? `+${op.delta}` : op.delta} 🪙</span>
+                              <span class="font-semibold opacity-80 max-w-[120px] truncate">${op.reason}</span>
+                              <button
+                                type="button"
+                                onClick=${() => handleDraftRemovePendingCoin(op.id)}
+                                class="w-5 h-5 rounded-lg bg-black/10 dark:bg-white/10 flex items-center justify-center text-[10px] active:scale-90"
+                                title="Bekor qilish"
+                              >
+                                ✕
+                              </button>
+                            </span>
                           `;
                         })}
                       </div>
-                    `}
+                    </div>
+                  `}
+                </div>
+
+                <!-- 3. Note -->
+                <div class="space-y-2">
+                  <div class="text-xs font-bold uppercase tracking-wider tg-hint">Izoh</div>
+                  <input
+                    type="text"
+                    value=${studentDraft.note || ""}
+                    onInput=${(e) =>
+                      setStudentDraft((prev) =>
+                        prev ? { ...prev, note: e.target.value } : prev
+                      )
+                    }
+                    placeholder="Izoh yozish..."
+                    class="w-full tg-secondary tg-text text-xs px-3.5 py-2.5 rounded-xl outline-none focus:ring-2 focus:ring-blue-500/30"
+                  />
+                  <div class="flex flex-wrap gap-1.5">
+                    ${QUICK_NOTES.map(
+                      (qNote) => html`
+                        <button
+                          key=${qNote}
+                          type="button"
+                          onClick=${() => {
+                            triggerHaptic("light");
+                            setStudentDraft((prev) =>
+                              prev
+                                ? { ...prev, note: prev.note === qNote ? "" : qNote }
+                                : prev
+                            );
+                          }}
+                          class=${`text-[11px] px-2.5 py-1 rounded-full font-medium transition-colors ${
+                            studentDraft.note === qNote
+                              ? "bg-blue-600 text-white"
+                              : "tg-secondary tg-hint hover:opacity-80"
+                          }`}
+                        >
+                          ${qNote}
+                        </button>
+                      `
+                    )}
+                  </div>
+                </div>
+
+                <!-- 4. Recent Coin History -->
+                <div class="space-y-2 pt-1">
+                  <div class="text-xs font-bold uppercase tracking-wider tg-hint">Oxirgi coin tarixi</div>
+                  ${stLogs.length === 0
+                    ? html`<div class="py-3 text-center text-xs tg-hint">Hali coin o'zgarishlari yo'q.</div>`
+                    : html`
+                        <div class="divide-y divide-slate-200/60 dark:divide-slate-700/60">
+                          ${stLogs.map((log) => {
+                            const isPlus = Number(log.delta) > 0;
+                            const isMarkedDelete = studentDraft.deletedLogIds.includes(log.id);
+                            return html`
+                              <div
+                                key=${log.id}
+                                class=${`py-2 flex items-center justify-between gap-2 transition-opacity ${
+                                  isMarkedDelete ? "opacity-45 line-through" : ""
+                                }`}
+                              >
+                                <div class="min-w-0">
+                                  <div class="text-xs font-bold truncate">
+                                    ${log.reason || (isPlus ? "Rag'batlantirish" : "Jarima")}
+                                  </div>
+                                  <div class="text-[10px] tg-hint">${formatUzDate(log.log_date)}</div>
+                                </div>
+                                <div class="flex items-center gap-1.5 shrink-0">
+                                  <span
+                                    class=${`px-2 py-0.5 rounded-lg text-xs font-extrabold ${
+                                      isPlus
+                                        ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                        : "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                                    }`}
+                                  >
+                                    ${isPlus ? `+${log.delta}` : log.delta} 🪙
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick=${() => handleDraftToggleDeleteLog(log.id)}
+                                    class=${`w-7 h-7 rounded-lg flex items-center justify-center active:scale-90 transition-transform ${
+                                      isMarkedDelete
+                                        ? "bg-blue-500/15 text-blue-600 dark:text-blue-400"
+                                        : "bg-rose-500/10 hover:bg-rose-500/20 text-rose-600 dark:text-rose-400"
+                                    }`}
+                                    title=${isMarkedDelete ? "Qayta tiklash" : "O'chirish va coinni qaytarish"}
+                                    aria-label=${isMarkedDelete ? "Qayta tiklash" : "O'chirish"}
+                                  >
+                                    ${isMarkedDelete
+                                      ? html`<span class="text-xs font-black">↩</span>`
+                                      : html`
+                                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                                            <polyline points="3 6 5 6 21 6" />
+                                            <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                                            <path d="M10 11v6" />
+                                            <path d="M14 11v6" />
+                                            <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+                                          </svg>
+                                        `}
+                                  </button>
+                                </div>
+                              </div>
+                            `;
+                          })}
+                        </div>
+                      `}
+                </div>
+              </div>
+
+              <!-- Sticky Footer with Cancel & Save -->
+              <div class="px-5 py-3.5 border-t border-slate-200/60 dark:border-slate-700/60 tg-card shrink-0 space-y-2">
+                ${outcome.hasChanges &&
+                html`
+                  <div class="text-[11px] font-bold text-amber-600 dark:text-amber-400 text-center">
+                    Saqlanmagan o'zgarishlar bor — saqlash uchun tugmani bosing
+                  </div>
+                `}
+                <div class="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick=${() => closeStudentProfileModal(true)}
+                    class="py-3 rounded-xl tg-secondary tg-text text-sm font-bold active:scale-95 transition-transform"
+                  >
+                    Bekor
+                  </button>
+                  <button
+                    type="button"
+                    onClick=${handleSaveStudentProfile}
+                    disabled=${!outcome.hasChanges}
+                    class=${`col-span-2 py-3 rounded-xl text-sm font-extrabold shadow-sm active:scale-95 transition-all ${
+                      outcome.hasChanges
+                        ? "bg-blue-600 text-white shadow-blue-500/30"
+                        : "tg-secondary tg-hint opacity-60 cursor-not-allowed"
+                    }`}
+                  >
+                    ${outcome.hasChanges ? "💾 Saqlash" : "O'zgarish yo'q"}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -3439,9 +3660,10 @@ function App() {
                               type="button"
                               onClick=${() => {
                                 selectGroup(g.id);
-                                setSearchQuery(st.name);
+                                setSearchQuery("");
                                 setActiveTab("check");
                                 setGlobalSearchOpen(false);
+                                openStudentProfileModal(st.id, g.id);
                               }}
                               class="py-1.5 px-2 rounded-xl bg-blue-500/12 text-blue-600 dark:text-blue-400 text-[11px] font-bold active:scale-95"
                             >
